@@ -92,7 +92,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
             'dedicated': True,
             'authorized': True,
             'allow_setup': True,
-            'remote_root': '/srv/plumb',
+            'remote_root': '/home/plumb',
             'product_dir': '/product/demo-app',
         }
         self.node = SimpleNamespace(
@@ -162,7 +162,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
         return persisted, sess
 
     def test_cleanup_paths_expand_session_vars_and_reject_traversal(self):
-        workspace = '/srv/plumb/tasks/task-2/sessions/sess-16'
+        workspace = '/home/plumb/tasks/task-2/sessions/sess-16'
         expanded = _validated_cleanup_paths(
             [
                 '$PLUMB_SESSION_WORK/extract',
@@ -170,7 +170,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
                 '$PLUMB_SESSION_ROOT/cache',
                 '${TMPDIR}/scratch',
                 '$PLUMB_SESSION_WORK',
-                '/var/plumb/direct.log',
+                '/tmp/direct.log',
             ],
             workspace=workspace,
         )
@@ -182,7 +182,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
                 f'{workspace}/cache',
                 f'{workspace}/tmp/scratch',
                 f'{workspace}/work',
-                '/var/plumb/direct.log',
+                '/tmp/direct.log',
             ],
         )
 
@@ -194,7 +194,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
 
         for bad in (
             ['$PLUMB_SESSION_WORK/../escape'],
-            ['/var/plumb/../etc/passwd'],
+            ['/tmp/../etc/passwd'],
             ['relative/extract'],
             ['$UNKNOWN_VAR/extract'],
             [''],
@@ -215,7 +215,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
         )
         self.assertEqual(result['status'], 'succeeded')
         self.assertEqual(len(self.transport.run_calls), 1)
-        expected_cleanup = '/srv/plumb/task-2-testowner123/sessions/sess-16/work/extract'
+        expected_cleanup = '/home/plumb/task-2-testowner123/sessions/sess-16/work/extract'
         self.assertEqual(self.transport.run_calls[0]['kwargs']['cleanup_paths'], [expected_cleanup])
 
     def test_prepare_call_refuses_invalid_plumb_lab_run_before_creating_hold(self):
@@ -273,7 +273,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
         )
         call_id = 'call-preinvoke-refusal'
         key = f'sess-16:{call_id}'
-        args = {'command': 'echo mutate', 'cleanup_paths': ['/var/plumb/x']}
+        args = {'command': 'echo mutate', 'cleanup_paths': ['/tmp/x']}
         effect = operation_effect('plumb_lab_run', args)
         self.assertIsNone(prepare_repair_refusal(
             self.store, self.ids, wo, 'plumb_lab_run', args, call_id, session_id='sess-16', effect=effect,
@@ -323,7 +323,7 @@ class CleanupPathExpansionAndPreExecValidationTest(unittest.TestCase):
         )):
             call_id = f'call-posthold-{idx}'
             key = f'sess-16:{call_id}'
-            args = {'command': 'echo mutate', 'cleanup_paths': ['/var/plumb/x']}
+            args = {'command': 'echo mutate', 'cleanup_paths': ['/tmp/x']}
             effect = operation_effect('plumb_lab_run', args)
             with self.subTest(exc=type(exc).__name__):
                 # Manually simulate a hold already created prior to _invoke raising pre-SSH error.

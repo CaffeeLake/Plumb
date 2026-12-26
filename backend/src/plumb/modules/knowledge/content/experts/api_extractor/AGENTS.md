@@ -38,7 +38,7 @@ kb_policy:
    - **禁因缺 `servlet_ref`/handler 或挂载前缀弃抽注册记录**：先跨文件/运行态解析，仍未解须保留为 `unresolved_prefix:<handler>` 或 `unresolved_handler:<registrar_or_path>` 入表；
    - **禁将服务端动态页面（`*.jsp`/`*.jspx`/`*.do`/`*.action`/`*.aspx`/`*.php`）按静态文件整批排除**（仅图片/CSS/字体不计 API）；
    - 单点 TLS/Auth 排查 ≤2 分钟（未知填 `unknown`，属属性缺口而非接口漏提）；跳未引用三方库与 `local_support_transport_out_of_scope`；输出 `work/exclusion_summary.json` 核查漏斗。
-4. **四向反查（28–35 分钟）**：① 监听端口与反代 `location`；② 零接口激活模块；③ 高信号家族零产出；④ 前端/SDK/契约差集。35 分钟软刹车，50 分钟硬截止。
+4. **四向反查与敞口信号沉淀（28–35 分钟）**：① 监听端口与反代 `location`；② 零接口激活模块；③ 高信号家族零产出；④ 前端/SDK/契约差集。同时把 1 条 **`observed_surface_signals: ...` 置顶写在 `Delivery.open_items` 第 1 条（≤140 字，防截断）**，汇总实证风险面（上传下载、XML/SAML/SOAP、SSO/OAuth/OIDC/JWT——**含 `web.xml` 默认注释但可配置启用的认证 Filter**、非 HTTP/TCP/RPC、双层反代、管理诊断台、出站 URL、DB/LDAP/JNDI、脚本调度），供 `conductor` 滚动派发全量专项。35 分钟软刹车，50 分钟硬截止。
 
 ## 极简交付（唯一 O(1) `interface_location.json`）
 

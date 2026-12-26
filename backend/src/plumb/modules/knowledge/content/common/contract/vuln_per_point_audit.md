@@ -158,3 +158,13 @@ reverse_trace: {
 ```
 
 `baselines`、`baseline_coverage` 和 `reverse_trace` 是强制字段。每个点至少映射一个 `interface_inventory_ref`；`attack_surface_ref` 仅在 accepted `attack_surface` 材料存在时登记。`unmapped_reason` 仅用于登记真实上游基线缺口，写它时 `status` 不得高于 `open`。`unreached_baseline_entries` 必须列出 `{baseline_key,identifier,reason,next_owner}` 形式的真实基线身份，记录本轮未深入或未完成追踪的条目，供 Lead 计算总覆盖缺口；没有缺口时可给 `[]`，禁止泛化说明。`blocking_controls` 是强制字段。候选若被控制阻断，`blocker_state=enforced`；注释、日志或未消费的校验返回值不能算 enforced。任何疑似控制先读注册顺序、规范化流程和返回值消费路径；证据不足写 `unclear`。确实没有静态阻塞点时输出空数组，并令 `blocking_control_coverage=covered`。`evidence_refs` 至少一条，被 excluded 的空点除外。同类多命中必须继续登记；0 命中交付覆盖声明并写明分母，禁止伪造空点。
+
+**8. 邻域风险敞口接力（不越界立项、必传线索）**
+
+所有 `vuln_*` 静态专家严守 `forbidden: ["cross_class_verdict"]`，不得越界把其他漏洞类立项为本类候选；但审计过程中若发现具有明确源码、配置或依赖证据的**邻域风险敞口**（例如：路由审计发现 SAML/OIDC/SSO 认证 Filter、代码执行审计发现 XML/SAML/脚本沙箱或 LDAP/JNDI 汇点、反序列化审计发现依赖文件写/配置路径控制的二阶 `ObjectInputStream` + gadget 链或原生 ELF 解析器），**必须在最终 `Delivery.open_items` 前 2 条内（置顶、单条 ≤140 字，防宿主前 5 条截断）按统一格式登记接力线索**：
+
+```text
+handoff_exposure[<target_expert_id>]: <file/class/config> — <observed exposure & trigger condition>
+```
+
+其中 `<target_expert_id>` 取真实专项 ID（如 `vuln_crypto_misuse`、`auth_auditor`、`vuln_protocol_auth`、`vuln_file_access`、`vuln_xxe_xml`、`vuln_server_injection`、`vuln_object_injection`、`vuln_sandbox_app`、`vuln_mem_primitive`、`chain_analyst` 等）。该条目不计为本类候选，也不改变本单交付状态，专供 `conductor` 在下一波空闲并发槽位自动滚动派发对应专项，确保审计广度无盲区。

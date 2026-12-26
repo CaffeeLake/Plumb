@@ -1,58 +1,109 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Plumb Logo" width="120" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="Plumb — 自主多 Agent 漏洞研究编排与开源后训练轨迹" width="100%" />
+  </picture>
 </p>
 
-# Plumb
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License" /></a>
+  <a href="backend/pyproject.toml"><img src="https://img.shields.io/badge/Python-3.13%2B-3776AB.svg" alt="Python 3.13+" /></a>
+  <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese"><img src="https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg" alt="中文教程" /></a>
+  <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-english"><img src="https://img.shields.io/badge/Docs-English-0A66C2.svg" alt="Docs (EN)" /></a>
+  <a href="https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HF%20Dataset-SFT%20%26%20DPO%20Traces-FFD21E.svg" alt="Hugging Face Dataset" /></a>
+  <a href="https://0day-rubbish.com/blog"><img src="https://img.shields.io/badge/Public_Disclosures-0day--rubbish.com-critical.svg" alt="Public Disclosures" /></a>
+  <a href="https://t.me/+x0dcHrpKVqYwY2U1"><img src="https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg" alt="Telegram" /></a>
+  <a href="https://discord.gg/r5wpaYuRA"><img src="https://img.shields.io/badge/Discord-Join_Server-5865F2.svg" alt="Discord" /></a>
+</p>
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB.svg)](backend/pyproject.toml)
-[![Docs (CN)](https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)
-[![Docs (EN)](https://img.shields.io/badge/Docs-English-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english)
-[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-Reasoning_Traces-FFD21E.svg)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
-[![Disclosures](https://img.shields.io/badge/Disclosures-180_Advisories-critical.svg)](https://0day-rubbish.com/blog)
-[![CVEs](https://img.shields.io/badge/CVEs-15_Confirmed_%7C_120%2B_Pending-orange.svg)](https://0day-rubbish.com/blog)
-[![Telegram](https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg)](https://t.me/+x0dcHrpKVqYwY2U1)
-[![Discord](https://img.shields.io/badge/Discord-Join_Server-5865F2.svg)](https://discord.gg/r5wpaYuRA)
-
-[English](README.md) | 中文 | [官方中文教程](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese) | [Official Docs (EN)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english) | [🤗 思考轨迹数据集](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
+<p align="center">
+  <a href="README.md">English</a> · <strong>中文</strong> · <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese">官方中文教程</a> · <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-english">Official Docs (EN)</a> · <a href="https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces">🤗 开源 SFT/DPO 数据集</a>
+</p>
 
 > [!IMPORTANT]
 > **授权防御研究与合规声明**：Plumb 是一款面向**授权安全测试、产品上线前自检与学术研究**的开源双用途安全研究编排框架，仅限对你拥有所有权或取得明确书面授权的软件制品，在**独立隔离私有实验环境**中使用。严禁针对未授权第三方资产或公网基础设施执行任何探测与利用操作。安全与合规联系通道见 [SECURITY.md](SECURITY.md)。
 
-Plumb 是一个基于 Codex CLI 构建的多 Agent 开源安全研究编排系统，面向**授权范围内的闭源私有化部署产品**，核心目标是在独立实验环境中真实部署目标服务，完成端到端深度漏洞研究并验证未授权远程代码执行（RCE）。
+Plumb 是一个基于 Codex CLI 构建的多 Agent 开源漏洞研究编排系统，面向**授权范围内的闭源私有化部署软件**，全自动贯通独立环境真实部署、反编译还原、自纠错活体动态验证、可复现 PoC 固化以及**无损开源后训练轨迹导出**。
 
-## 已发现的真实漏洞成果
+**真实产出成果**：基于 Plumb，我们已在闭源企业级软件与网络/工控设备上公开披露 **180+ 篇真实漏洞分析**（含 **15+ 已确认 CVE**、**120+ CVE 申请在途**，完整根因与复现 PoC 见 **[0day-rubbish.com/blog](https://0day-rubbish.com/blog)**），并**将单个 0-day 漏洞的端到端研究成本降低至 10 美元以内**。
 
-截至目前，基于这套研究流程已在闭源企业级软件与网络/工控设备上公开披露 **180 篇**漏洞分析（完整根因与复现细节见 **[https://0day-rubbish.com/blog](https://0day-rubbish.com/blog)** ）。其中已有 **15 个**独立漏洞获确认 CVE 编号（4 个厂商 CNA 已公开、11 个 MITRE 已分配），另有 **120+ 个**漏洞处于 CVE 编号申请在途。
+## 全流程实战演示
 
-## Plumb 是什么
+<p align="center">
+  <img src="assets/plumb-demo.gif" alt="Plumb 端到端自主漏洞研究与开源 SFT 轨迹导出全流程演示" width="100%" />
+</p>
 
-跟纯静态代码扫描或黑盒渗透脚本不同，Plumb 把闭源产品的安全研究拆成一套标准化、可复用的多专家协作流程：
+## 为什么选择 Plumb
 
-- **先真实部署，再做研究**：优先在隔离的专用实验机上通过容器或虚拟机把目标产品真实跑起来，校验进程、端口、协议与基本访问均就绪后，再往下推进提取、审计和动态验证，只交付能在真实运行环境里稳定复现的结果。
-- **51 档专家协作（1 档总控 `conductor` + 50 档安全研究专家）**：由总控调度专家（`conductor`）根据当前阶段与缺口动态规划工单，协调部署、材料提取、二进制/字节码还原、全量接口收集、20+ 漏洞族静态审计、动态验证、攻击链构造、PoC 固化以及独立复核与报告专家并行推进。
-- **证据锚定与独立证伪**：每个研究结论都绑定宿主机观测记录与 SHA-256 哈希证据；关键漏洞和 PoC 必须经过独立证伪（`review_falsifier`）或目标机盲重放（`review_attack_validator`）验收后才能定性，最大程度压低误报。
-- **全链路思考与执行留痕**：完整持久化每一轮专家会话、思维链、工具调用、工单依赖、失败返工与耗时统计（`expert-trace/v1`），既方便排查优化，也便于导出高质量长程安全研究过程数据。
+与脆弱的静态规则扫描器或容易幻觉误报、狂烧 Token 的单 Agent 对话循环不同，Plumb 将**确定性宿主机编排内核（Python）**与**专业化安全推理专家**彻底解耦：
 
-典型执行链路如下：
+- **高自动化闭环（从自动部署直达可复现 PoC）**：在隔离实验机自动完成目标容器/虚拟机部署与端口健康校验，继而全自动推进代码提取、字节码/二进制反编译还原、多协议路由测绘、栈与特征匹配的并行审计、攻击链构造以及 PoC 与技术报告产出，无需人工逐步介入。
+- **内建自我纠错与活体证伪机制**：静态候选绝不直接定性，必须经活体容器 A/B 对照实测；一旦假设被活体证伪，编排器自动回收算力并转向新的未验证攻击面。最终攻击链与 PoC 均需绑定宿主机观测与 SHA-256 证据回执，并经独立盲重放（`review_attack_validator`）或证伪复核（`review_falsifier`）验收，将误报压至最低。
+- **低 Token 消耗的紧凑编排**：各阶段专家通过类型化产物总线交接精简结构化成果，而非在 Agent 之间无限堆积原始聊天上下文；受控会话窗口配合高命中率的前缀缓存复用，使数小时长程深度研究依然保持极低的 Token 成本。
+- **全链路无损留痕与后训练数据导出**：完整持久化每一轮专家会话的思考过程、工具调用、证伪转向与门禁结果（`expert-trace/v1`），可直接清洗导出为去品牌化、开箱即训的 OpenAI/ChatML SFT 与 DPO 数据集。
+
+## 核心架构
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img src="assets/architecture-dark.svg" alt="Plumb 双圈架构图：自主安全研究主干与开源后训练数据流水线" width="100%" />
+  </picture>
+</p>
+
+典型自适应研究主链路如下：
 
 ```text
-conductor（总控规划）
-  → deployment_engineer（独立环境真实部署与就绪验证）
-  → extractor（运行态/安装包代码与依赖提取）
-  → code_restorer（字节码/二进制代码还原）
-  → api_extractor（多协议暴露面与全量接口基线）
-  → 静态审计集群（free_auditor / vuln_code_exec / vuln_route_bypass / vuln_deserialization / vuln_file_access 等）
-  → dynamic_prober（针对真实运行服务的动态验证）
-  → chain_analyst（攻击链构造）
-  → poc_author（稳定可复现 PoC 固化）
-  → review_attack_validator / review_falsifier（独立验证与证伪复核）
-  → report_writer / report_compliance（技术报告与合规审查）
+conductor（基于证据与缺口的动态编排规划）
+  → deployment_engineer（独立实验环境真实部署与健康验收）
+  → extractor（运行态/安装包代码、配置与依赖提取）
+  → code_restorer（字节码/二进制代码反编译还原）
+  → api_extractor（多协议暴露面与可达路由基线测绘）
+  → 并行静态审计波次（按栈与路由特征匹配的 vuln_* 专项 + 凭据/组件审计）
+  → dynamic_prober（活体 A/B 对照验真、假说证伪与转向触发）
+  → chain_analyst（多跳攻击链构造）
+  → poc_author（稳定可复现单文件 PoC 固化）
+  → review_attack_validator / review_falsifier（独立盲重放与证伪复核）
+  → report_writer / report_compliance（深度技术报告与合规校验）
 ```
 
-> 给 AI Agent 的操作手册见根目录的 [agent-CN.md](agent-CN.md)（[English](agent.md)）。
->
-> **完整脱敏思考与对话过程数据集（Hugging Face）**：可直接在线浏览全部 349 轮专家会话索引或下载完整 `.tar.zst` 归档：**[https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)**（下载与解压说明见 [`examples/README.md`](examples/README.md)）。
+> 给 AI Agent 自主操作 Plumb 的说明见根目录的 [agent-CN.md](agent-CN.md)（[English](agent.md)）。
+
+---
+
+## 训练你自己的安全 Agent（开源 SFT & DPO 数据集）
+
+Plumb 不仅是一套自主安全研究引擎，同时也在 Hugging Face 开源维护 **[`PlumbDataset/plumb-reasoning-traces`](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)**（Apache-2.0）——源自真实闭源软件端到端研究过程的**100% 无损、零品牌化、可直接用于微调的长程推理轨迹数据集**。
+
+- **开箱即训标准格式**：原生 OpenAI / ChatML `messages[]` 结构（`system`、`user`、`assistant` 含完整未截断 `reasoning_content` 与结构化 `tool_calls`、`tool`），配套经实证对齐的 `tools[]` JSON Schema，零改造直接适配 **LLaMA-Factory**、**TRL**、**Unsloth**、**Axolotl**、**OpenRLHF** 与 **veRL**。
+- **零框架锁定，模型可泛化**：所有内部工具均 1:1 确定性映射为通用工具原语（`run_shell`、`read_file`、`read_workspace_file`、`search_code`、`list_dir`、`check_service`、`save_artifact` 等），彻底剥离 Plumb 专属品牌与内部术语，微调后的模型可直接接入任意自研 Coding / Security Agent。
+- **稀缺的真实自我纠偏信号**：完整保留真实部署、反编译、活体证伪转向与盲重放闭环，并附带严格零事后泄露的 `dpo` 偏好对配置及原始脱敏 `.tar.zst` 归档。
+
+```python
+from datasets import load_dataset
+import json
+
+# 默认配置（sft）：100% 无损、零品牌化的标准 OpenAI/ChatML 多轮轨迹
+ds = load_dataset("PlumbDataset/plumb-reasoning-traces", "sft", split="train")
+
+# 筛选高纯度实战安全研究轨迹（适配 128k 上下文窗口）
+sft_128k = ds.filter(
+    lambda x: x["domain_category"] == "security_research"
+    and x["is_sft_recommended"]
+    and x["fits_128k"]
+)
+
+# 筛选 32k 上下文窗口子集
+sft_32k = sft_128k.filter(lambda x: x["fits_32k"])
+
+sample = sft_128k[0]
+tools = json.loads(sample["tools"])
+messages = sample["messages"]  # 可直接送入 apply_chat_template() / SFTTrainer / LLaMA-Factory
+```
+
+在线浏览与下载：**[Hugging Face (`PlumbDataset/plumb-reasoning-traces`)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)**，原始归档解压说明见 [`examples/README.md`](examples/README.md)。
 
 ---
 
@@ -60,16 +111,15 @@ conductor（总控规划）
 
 ### 方式 A：官方 Docker 镜像一键启动（推荐，零本地依赖）
 
-官方公开多架构控制面镜像（**`ghcr.io/exploit-garbage/plumb:latest`**，原生支持 `linux/amd64` 与 `linux/arm64`，约 `620 MB`，无需登录即可直接拉取）已默认预装并锁死 **Python 3.13**、**SQLite 3.55+**、独立静态版 **Codex CLI**、`ripgrep`、`openssh-client`、`zstd`、`jq` 及预编译前端——**无需在宿主机手动安装 Python、SQLite、Node.js 或 Codex CLI**。
+官方多架构控制面镜像（**`ghcr.io/exploit-garbage/plumb:latest`**，原生支持 `linux/amd64` 与 `linux/arm64`，约 `620 MB`）已默认预装并锁死 **Python 3.13**、**SQLite 3.55+**、独立静态版 **Codex CLI**、`ripgrep`、`openssh-client`、`zstd`、`jq` 及预编译前端——**无需在宿主机手动安装 Python、SQLite、Node.js 或 Codex CLI**。
 
-> **宿主机空间与资源建议**：挂载的 `./workspace` 宿主机目录建议预留 **≥ 20 GB 可用磁盘空间**（`plumb.db`、完整流式思考轨迹、`.ssh/known_hosts`、证据包与报告均直接落盘到宿主机挂载卷，不占用容器可写层空间），并为 Docker 分配 **≥ 4 GB 内存**（`docker-compose.yml` 已默认配置 `shm_size: 1gb`、`nofile: 65536` 与日志轮转）。
+> **宿主机空间与资源建议**：挂载的 `./workspace` 宿主机目录建议预留 **≥ 20 GB 可用磁盘空间**（`plumb.db`、完整流式思考轨迹、证据包与报告均直接落盘到宿主机挂载卷，不占用容器可写层空间），并为 Docker 分配 **≥ 4 GB 内存**（`docker-compose.yml` 已默认配置 `shm_size: 1gb`、`nofile: 65536` 与日志轮转，避免长程多并发会话资源不足）。
 
-用户只需填写 **4 项信息**（大模型 Responses Endpoint + API Key，以及已授权 Lab 实验机地址 + 密码），容器首次启动会自动生成 `./workspace/plumb.json` 并完成 SSH 主机密钥首次信任钉扎：
+用户只需填写 **4 项信息**（大模型 Responses Endpoint + API Key，以及已授权 Lab 实验机地址 + 密码），容器首次启动会自动生成 `./workspace/plumb.json`：
 
 ```sh
-# 1. 拉取官方最新镜像（支持 linux/amd64 与 linux/arm64，免登录直接拉取）
+# 1. 拉取官方镜像（支持 linux/amd64 与 linux/arm64）
 docker pull ghcr.io/exploit-garbage/plumb:latest
-docker run --rm ghcr.io/exploit-garbage/plumb:latest version
 
 # 2. 创建本地 .env（仅需填写模型 Endpoint/Key 与已授权实验机地址/密码）
 mkdir -p workspace
@@ -83,8 +133,8 @@ PLUMB_LAB_PASSWORD=替换为实际实验机密码
 EOF
 chmod 600 .env
 
-# 3. 执行器全量自检（首次运行自动生成 ./workspace/plumb.json 并钉扎实验机 SSH 指纹）
-docker run --rm --pull=always --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+# 3. 执行器全量自检（首次运行自动在 ./workspace 生成 plumb.json）
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
   ghcr.io/exploit-garbage/plumb:latest \
   --product example-product executor check --transport app-server --profile all
 
@@ -104,11 +154,9 @@ docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspa
 也可以使用仓库自带的 `docker-compose.yml` 一键拉起本地 HTTP 控制面 API（`http://127.0.0.1:8000/docs`）：
 
 ```sh
-docker compose pull && docker compose up -d
+docker compose up -d
 ```
 
-> **保持最新代码版本**：`main` 分支每次提交都会由 GitHub Actions 自动重编推送 `ghcr.io/exploit-garbage/plumb:latest`；由于底层 Python / SQLite / Codex 运行时镜像层可复用，执行 `docker pull ghcr.io/exploit-garbage/plumb:latest`（或在 `docker run` 加 `--pull=always`）仅需增量下载几 MB 代码层即可秒级更新。
->
 > **SSH 私钥认证（可选）**：如实验机使用私钥登录而非密码，只读挂载私钥文件（`-v ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro`）并设置 `PLUMB_LAB_KEY_FILE=/root/.ssh/id_ed25519` 即可。
 
 ### 方式 B：本地源码安装
@@ -340,13 +388,13 @@ npm --prefix web run dev -- --host 127.0.0.1
 ## 仓库结构与授权边界
 
 - `backend/src/plumb/`：调度内核、契约注册表、执行器适配器、持久化存储、CLI 与 HTTP API。
-- `backend/src/plumb/modules/knowledge/`：51 档安全研究专家知识供给（1 档总控 `conductor` + 50 档专项专家）及其校验与挂载模块。
+- `backend/src/plumb/modules/knowledge/`：总控 `conductor` 与各专项安全研究专家知识供给及其校验与挂载模块。
 - `web/src/`：本地研究控制台。
 - `scripts/`：实验机反编译工具安装脚本（`install_preparation_tools.sh`，仅含官方上游源）与协议字段生成脚本（`generate_app_server_protocol.py`）。
 - `plumb`：项目统一启动入口。
 - `plumb.example.json`：不含任何凭据的配置模板。
 - `agent.md` / `agent-CN.md`：面向 AI Agent 的 Plumb 操作规范（英/中双语）。
-- `examples/`：外部托管脱敏思考轨迹数据集说明与下载指南（托管于 [Hugging Face `PlumbDataset/plumb-reasoning-traces`](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)，见 [`examples/README.md`](examples/README.md)）。
+- `examples/`：托管于 [Hugging Face `PlumbDataset/plumb-reasoning-traces`](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces) 的脱敏思考轨迹与 SFT/DPO 数据集使用指南（见 [`examples/README.md`](examples/README.md)）。
 - `LICENSE` / `SECURITY.md`：Apache-2.0 开源协议与授权边界 / 合规联系通道。
 
 **授权与安全说明**：Plumb 仅用于**已获明确授权的产品材料与独立私有实验环境**。请勿对未授权目标运行任何探测或利用操作。
@@ -355,9 +403,10 @@ npm --prefix web run dev -- --host 127.0.0.1
 
 ## 联系与社区交流
 
-我们很愿意为大模型厂商提供高质量的漏洞研究过程训练数据。如果有商业合作意向，欢迎联系：**`contact@0day-rubbish.com`**
+我们很愿意与大模型研发团队、后训练团队及安全工程团队开展合作，提供经过实测验证的跨技术栈漏洞研究轨迹与训练数据。商业或数据合作欢迎通过邮件异步联系：**`contact@0day-rubbish.com`**
 
 如果在使用过程中有任何问题或建议，欢迎加入社区一起讨论：
 
+- **Hugging Face 数据集**：https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces
 - **Telegram**：https://t.me/+x0dcHrpKVqYwY2U1
 - **Discord**：https://discord.gg/r5wpaYuRA

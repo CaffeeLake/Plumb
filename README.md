@@ -1,58 +1,109 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Plumb Logo" width="120" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="Plumb — Autonomous Multi-Agent Vulnerability Research & Open Training Traces" width="100%" />
+  </picture>
 </p>
 
-# Plumb
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License" /></a>
+  <a href="backend/pyproject.toml"><img src="https://img.shields.io/badge/Python-3.13%2B-3776AB.svg" alt="Python 3.13+" /></a>
+  <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-english"><img src="https://img.shields.io/badge/Docs-English-0A66C2.svg" alt="Docs (EN)" /></a>
+  <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese"><img src="https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg" alt="Docs (CN)" /></a>
+  <a href="https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HF%20Dataset-SFT%20%26%20DPO%20Traces-FFD21E.svg" alt="Hugging Face Dataset" /></a>
+  <a href="https://0day-rubbish.com/blog"><img src="https://img.shields.io/badge/Public_Disclosures-0day--rubbish.com-critical.svg" alt="Public Disclosures" /></a>
+  <a href="https://t.me/+x0dcHrpKVqYwY2U1"><img src="https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg" alt="Telegram" /></a>
+  <a href="https://discord.gg/r5wpaYuRA"><img src="https://img.shields.io/badge/Discord-Join_Server-5865F2.svg" alt="Discord" /></a>
+</p>
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB.svg)](backend/pyproject.toml)
-[![Docs (EN)](https://img.shields.io/badge/Docs-English-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english)
-[![Docs (CN)](https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)
-[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-Reasoning_Traces-FFD21E.svg)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
-[![Disclosures](https://img.shields.io/badge/Disclosures-180_Advisories-critical.svg)](https://0day-rubbish.com/blog)
-[![CVEs](https://img.shields.io/badge/CVEs-15_Confirmed_%7C_120%2B_Pending-orange.svg)](https://0day-rubbish.com/blog)
-[![Telegram](https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg)](https://t.me/+x0dcHrpKVqYwY2U1)
-[![Discord](https://img.shields.io/badge/Discord-Join_Server-5865F2.svg)](https://discord.gg/r5wpaYuRA)
-
-English | [中文](README-CN.md) | [Official Docs (EN)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english) | [官方中文文档](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese) | [🤗 Reasoning Traces Dataset](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
+<p align="center">
+  <strong>English</strong> · <a href="README-CN.md">中文</a> · <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-english">Official Docs (EN)</a> · <a href="https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese">官方中文文档</a> · <a href="https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces">🤗 Open SFT/DPO Dataset</a>
+</p>
 
 > [!IMPORTANT]
 > **Authorized Defensive Research & Compliance Notice**: Plumb is a dual-use security research orchestration framework intended strictly for **authorized security testing, pre-release auditing, and academic research** on software you own or have explicit written permission to evaluate, running inside **isolated private lab environments**. Never target unauthorized third-party systems or public infrastructure. See [SECURITY.md](SECURITY.md) for security and compliance contacts.
 
-Plumb is an open-source multi-agent security research orchestration system built on top of Codex CLI. It targets **authorized closed-source, privately deployed products**, deploying the real target service inside an isolated lab environment and driving end-to-end vulnerability research through to verified unauthenticated remote code execution (RCE).
+Plumb is an open-source multi-agent vulnerability research orchestration system built on top of Codex CLI. It targets **authorized closed-source, privately deployed software** — automating the entire lifecycle from isolated live deployment and bytecode/binary restoration to self-correcting dynamic verification, reproducible PoC authoring, and **lossless open-source post-training trace generation**.
 
-## Disclosed Vulnerability Results
+**Proven in practice:** Using Plumb, our team has publicly disclosed **180+ real-world vulnerability advisories** across closed-source enterprise software and network/ICS appliances (**15+ confirmed CVEs**, **120+ in the CVE assignment queue**, full root-cause analyses and PoCs at **[0day-rubbish.com/blog](https://0day-rubbish.com/blog)**) — **reducing the end-to-end research cost of a single 0-day to under $10**.
 
-Using this workflow, our team has publicly disclosed **180** vulnerability advisories across closed-source enterprise software and network/ICS appliances (full root-cause analyses and reproduction details at **[https://0day-rubbish.com/blog](https://0day-rubbish.com/blog)**). Fifteen distinct findings already have confirmed CVE identifiers (4 published by vendor CNAs and 11 assigned by MITRE), with 120+ additional disclosures currently in the CVE assignment queue.
+## See Plumb in Action
 
-## What Plumb Is
+<p align="center">
+  <img src="assets/plumb-demo.gif" alt="Plumb Autonomous End-to-End Vulnerability Research & SFT Trace Export Workflow" width="100%" />
+</p>
 
-Instead of running static pattern scanners or ad-hoc black-box pentest prompts, Plumb organizes closed-source vulnerability research into a repeatable multi-agent pipeline:
+## Why Plumb
 
-- **Real deployment before analysis**: Plumb deploys the target product inside an isolated lab host (via container or VM) and verifies running processes, listening ports, protocols, and baseline access before moving into extraction, auditing, and dynamic testing. Every final claim is backed by a live reproducer.
-- **51 specialized agents (1 `conductor` orchestrator + 50 domain specialists)**: The `conductor` plans work orders based on actual evidence and gaps, coordinating deployment, artifact extraction, bytecode/binary code restoration, multi-protocol API surface mapping, 20+ vulnerability-class static auditors, dynamic probing, exploit chaining, PoC authoring, independent review, and reporting.
-- **Evidence anchoring and independent falsification**: Findings bind directly to host-observed receipts and SHA-256 hashes. Key vulnerabilities and PoCs pass through independent falsification (`review_falsifier`) or clean-room blind replay (`review_attack_validator`) on the target host to keep false positives near zero.
-- **Complete thinking and execution traces**: Every session persists full reasoning blocks, tool calls, work-order dependencies, rework cycles, and timing breakdowns (`expert-trace/v1`), making runs auditable and suitable for exporting structured long-horizon security research trajectories.
+Instead of brittle pattern scanners or open-ended single-agent chat loops that hallucinate findings and burn tokens, Plumb separates **deterministic orchestration** (Python host kernel) from **specialized reasoning** (domain expert agents):
 
-Typical execution flow:
+- **End-to-End Autonomy (Deploy-First to Verified PoC)**: Automatically provisions the real target service in an isolated lab container/VM, verifies live ports and baseline access, extracts & decompiles runtime code, maps reachable routes, dispatches stack-matched static/dynamic audit waves, builds exploit chains, and produces standalone PoCs and technical reports without manual babysitting.
+- **Built-In Self-Correction & Live Refutation**: Static candidates are never taken at face value. Live probes with A/B controls refute false positives against the running service and automatically re-route the coordinator toward unverified attack surfaces. Accepted chains and PoCs must pass independent blind replay (`review_attack_validator`) or falsification (`review_falsifier`) backed by host-observed SHA-256 evidence receipts.
+- **Token-Efficient Orchestration**: Specialists exchange compact, typed artifacts over a structured artifact bus rather than dumping unbounded conversation history across agents. Bounded per-session context windows and shared system/prefix caching keep prompt-cache hit rates high and total token consumption low across multi-hour runs.
+- **Lossless Reasoning Traces for LLM Post-Training**: Every session records complete reasoning chains, tool invocations, refutation pivots, and gate outcomes (`expert-trace/v1`) — ready to curate into directly trainable, framework-agnostic OpenAI/ChatML SFT and DPO datasets.
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img src="assets/architecture-dark.svg" alt="Plumb Dual-Circle Architecture: Autonomous Security Research Spine & Open Post-Training Pipeline" width="100%" />
+  </picture>
+</p>
+
+Typical adaptive execution spine:
 
 ```text
-conductor (orchestration & planning)
-  → deployment_engineer (real deployment & readiness check in isolated lab)
+conductor (evidence-driven orchestration & adaptive planning)
+  → deployment_engineer (real deployment & readiness verification in isolated lab)
   → extractor (extract backend code, configs & dependencies from runtime/installer)
   → code_restorer (restore bytecode/binary artifacts into readable source trees)
-  → api_extractor (multi-protocol exposure & full endpoint inventory)
-  → static audit cluster (free_auditor / vuln_code_exec / vuln_route_bypass / vuln_deserialization / vuln_file_access ...)
-  → dynamic_prober (live verification against the running target service)
+  → api_extractor (multi-protocol exposure & reachable endpoint inventory)
+  → parallel static audit waves (stack- & feature-matched vuln_* specialists + cred/SCA)
+  → dynamic_prober (live A/B probing, false-positive refutation & pivot triggers)
   → chain_analyst (multi-step exploit chain construction)
   → poc_author (reproducible standalone PoC authoring)
   → review_attack_validator / review_falsifier (independent blind replay & falsification)
-  → report_writer / report_compliance (technical report & compliance check)
+  → report_writer / report_compliance (structured technical advisory & compliance check)
 ```
 
 > For AI coding agents operating Plumb autonomously, see [agent.md](agent.md) ([中文](agent-CN.md)).
->
-> **Full Sanitized Reasoning & Dialogue Traces (Hugging Face Dataset)**: Browse all 349 sessions interactively or download the complete `.tar.zst` archives from **[https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)** (see [`examples/README.md`](examples/README.md) for download & extraction instructions).
+
+---
+
+## Train Your Own Security Agent (Open SFT & DPO Dataset)
+
+Plumb is not only an autonomous research engine — it also powers **[`PlumbDataset/plumb-reasoning-traces`](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)** on Hugging Face (Apache-2.0), a **directly trainable, 100% lossless, zero-brand** corpus of long-horizon security research trajectories curated from real closed-source runs.
+
+- **Directly Trainable Format**: Native OpenAI / ChatML `messages[]` (`system`, `user`, `assistant` with full `reasoning_content` + structured `tool_calls`, `tool`) paired with empirically verified `tools[]` JSON Schemas — compatible out of the box with **LLaMA-Factory**, **TRL**, **Unsloth**, **Axolotl**, **OpenRLHF**, and **veRL**.
+- **Zero Framework Lock-In**: All internal runtime tools are deterministically mapped 1:1 to generic tool primitives (`run_shell`, `read_file`, `read_workspace_file`, `search_code`, `list_dir`, `check_service`, `save_artifact`, etc.) with zero Plumb branding so fine-tuned models generalize cleanly to any custom coding or security agent.
+- **Real Self-Correction Signals**: Preserves complete multi-hour deployment, reverse-engineering, live refutation pivots, and blind-replay trajectories — alongside strictly zero-hindsight-leakage DPO preference pairs (`dpo` config) and raw sanitized `.tar.zst` archives.
+
+```python
+from datasets import load_dataset
+import json
+
+# Default config (`sft`): 100% lossless, zero-brand OpenAI/ChatML trajectories
+ds = load_dataset("PlumbDataset/plumb-reasoning-traces", "sft", split="train")
+
+# Filter to high-signal hands-on security research trajectories fitting your context window
+sft_128k = ds.filter(
+    lambda x: x["domain_category"] == "security_research"
+    and x["is_sft_recommended"]
+    and x["fits_128k"]
+)
+
+# Standard 32k context window subset
+sft_32k = sft_128k.filter(lambda x: x["fits_32k"])
+
+sample = sft_128k[0]
+tools = json.loads(sample["tools"])
+messages = sample["messages"]  # Ready for apply_chat_template() / SFTTrainer / LLaMA-Factory
+```
+
+Browse the dataset interactively on **[Hugging Face (`PlumbDataset/plumb-reasoning-traces`)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)** or see [`examples/README.md`](examples/README.md) for raw archive download instructions.
 
 ---
 
@@ -60,16 +111,15 @@ conductor (orchestration & planning)
 
 ### Option A: Official Docker Image (Recommended — Zero Local Dependencies)
 
-The official multi-arch public control-plane image (**`ghcr.io/exploit-garbage/plumb:latest`**, `linux/amd64` + `linux/arm64`, ~620 MB) comes pre-packaged with **Python 3.13**, **SQLite 3.55+**, a pinned standalone **Codex CLI**, `ripgrep`, `openssh-client`, `zstd`, `jq`, and the pre-built Web Console — **no local Python, SQLite, Node.js, or Codex setup required**.
+The official multi-arch control-plane image (**`ghcr.io/exploit-garbage/plumb:latest`**, `linux/amd64` + `linux/arm64`, ~620 MB) comes pre-packaged with **Python 3.13**, **SQLite 3.55+**, a pinned standalone **Codex CLI**, `ripgrep`, `openssh-client`, `zstd`, `jq`, and the pre-built Web Console — **no local Python, SQLite, Node.js, or Codex setup required**.
 
-> **Recommended Host Resources**: Allocate **>= 20 GB free disk space** on the mounted `./workspace` directory (`plumb.db`, streaming traces, `.ssh/known_hosts`, and reports are persisted directly on host storage, never inside the container layer) and **>= 4 GB RAM** (with `1 GB` `/dev/shm`, pre-configured in `docker-compose.yml`).
+> **Recommended Host Resources**: Allocate **>= 20 GB free disk space** on the mounted `./workspace` directory (long-horizon runs persist `plumb.db`, streaming traces, and artifacts directly on host storage, never inside the container layer) and **>= 4 GB RAM** (with `1 GB` `/dev/shm`, pre-configured in `docker-compose.yml`).
 
 You only need to provide **4 inputs** (your LLM Responses endpoint + API key, and your authorized SSH lab host + password):
 
 ```sh
-# 1. Pull the latest official image (linux/amd64 & linux/arm64, no login required)
+# 1. Pull the official image (linux/amd64 & linux/arm64)
 docker pull ghcr.io/exploit-garbage/plumb:latest
-docker run --rm ghcr.io/exploit-garbage/plumb:latest version
 
 # 2. Create a local .env with ONLY your model endpoint/key and authorized lab host/password
 mkdir -p workspace
@@ -83,8 +133,8 @@ PLUMB_LAB_PASSWORD=replace-with-your-lab-password
 EOF
 chmod 600 .env
 
-# 3. Verify executor readiness (auto-generates ./workspace/plumb.json & pins SSH host key on first run)
-docker run --rm --pull=always --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+# 3. Verify executor readiness (auto-generates ./workspace/plumb.json on first run)
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
   ghcr.io/exploit-garbage/plumb:latest \
   --product example-product executor check --transport app-server --profile all
 
@@ -101,14 +151,12 @@ docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspa
   --product example-product run task-1
 ```
 
-Or launch the local HTTP control-plane API (`http://127.0.0.1:8000/docs`) in one command with `docker-compose.yml` (includes `init: true`, `shm_size: 1gb`, `nofile: 65536`, and log rotation):
+Or launch the local HTTP control-plane API (`http://127.0.0.1:8000/docs`) in one command with the bundled `docker-compose.yml` (includes `init: true`, `shm_size: 1gb`, `nofile: 65536`, and log rotation):
 
 ```sh
-docker compose pull && docker compose up -d
+docker compose up -d
 ```
 
-> **Stay Up to Date**: Every push to `main` automatically rebuilds `ghcr.io/exploit-garbage/plumb:latest`; because the base runtime layers are cached, `docker pull ghcr.io/exploit-garbage/plumb:latest` (or `--pull=always`) only downloads a few MB of updated code layers in seconds.
->
 > **SSH Key Auth (Optional)**: To use an SSH private key instead of `PLUMB_LAB_PASSWORD`, mount it read-only (`-v ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro`) and set `PLUMB_LAB_KEY_FILE=/root/.ssh/id_ed25519`.
 
 ### Option B: Local Source Install
@@ -340,13 +388,13 @@ Open `http://127.0.0.1:5173` (OpenAPI docs at `http://127.0.0.1:8000/docs`). Bui
 ## Repository Layout & Authorization Scope
 
 - `backend/src/plumb/`: Orchestration kernel, I/O contracts, executor adapters, persistence, CLI, and HTTP API.
-- `backend/src/plumb/modules/knowledge/`: Knowledge supply for all 51 security research agents (1 `conductor` + 50 specialists) along with mounting and gate validation.
+- `backend/src/plumb/modules/knowledge/`: Modular knowledge supply for `conductor` and domain security research specialists, along with mounting and gate validation.
 - `web/src/`: Local research console.
 - `scripts/`: Lab decompiler provisioning script (`install_preparation_tools.sh`, official upstream sources only) and protocol field generator (`generate_app_server_protocol.py`).
 - `plumb`: Unified CLI launcher.
 - `plumb.example.json`: Credential-free configuration template.
 - `agent.md` / `agent-CN.md`: Operational guides for AI agents running Plumb.
-- `examples/`: Guide & links to the externally hosted sanitized reasoning trace archives on [Hugging Face (`PlumbDataset/plumb-reasoning-traces`)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces) ([`examples/README.md`](examples/README.md)).
+- `examples/`: Guide & links to the sanitized reasoning trace & SFT/DPO datasets hosted on [Hugging Face (`PlumbDataset/plumb-reasoning-traces`)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces) ([`examples/README.md`](examples/README.md)).
 - `LICENSE` / `SECURITY.md`: Apache-2.0 license and authorized-use / compliance contact policy.
 
 **Authorization & Safety Notice**: Plumb is strictly intended for **explicitly authorized software artifacts and isolated private lab environments**. Never run probes or exploit validation against unauthorized targets.
@@ -355,9 +403,10 @@ Open `http://127.0.0.1:5173` (OpenAPI docs at `http://127.0.0.1:8000/docs`). Bui
 
 ## Contact & Community
 
-We are open to partnering with LLM developers and research teams to provide verified, end-to-end vulnerability research trajectories as training data. For commercial or data-partnership inquiries, please contact: **`contact@0day-rubbish.com`**
+We partner with AI labs, post-training teams, and security engineering organizations to provide verified, cross-stack vulnerability research trajectories and RLVR datasets. For commercial or data-partnership inquiries, reach us asynchronously by email: **`contact@0day-rubbish.com`**
 
-If you have questions, feedback, or ideas while using Plumb, join the community discussion:
+If you have questions, feedback, or ideas while using Plumb, join the community:
 
+- **Hugging Face Dataset**: https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces
 - **Telegram**: https://t.me/+x0dcHrpKVqYwY2U1
 - **Discord**: https://discord.gg/r5wpaYuRA

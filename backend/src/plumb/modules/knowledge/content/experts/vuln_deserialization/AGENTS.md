@@ -42,19 +42,18 @@ kb_policy:
   6. `ds06-filter-blacklist-bypass-and-gadget-surface`（`java`/`dotnet`/`php`/`python`）：黑名单/Look-ahead Filter 绕过与真实依赖树/classpath gadget 核查；
   7. `ds07-native-recursive-parser-memory-handoff`（`binary`/`other`）：原生 C/C++ 递归反序列化或对象表生命周期异常（命中后登记假设并移交 `vuln_mem_primitive`）。
 
-## 高效实战工作流：零热身 + 硬收敛预算 + 一键打包
+## 高效实战工作流：零热身 + 硬收敛 + 一键打包
 
-0. **零热身纪律**：开局仅读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次，禁通读无关长文档。
-1. **硬收敛批探查（`plumb_lab_run <= 10` 次、`plumb_lab_read <= 10` 次）**：
-   - **脚本 1（反序列化函数 + 依赖树快筛，1–2 轮）**：直读还原源码树与制品目录，一次扫全 7 单元反序列化 sink（`ObjectInputStream`/`readObject`/`XMLDecoder`/`XStream`/`Yaml`/`enableDefaultTyping`/`Hessian`/`BinaryFormatter`/`unserialize`/`pickle`/`Marshal.load`/`decodeReply`/`decodeAction`/`node-serialize`/`v8.deserialize` 等）并同步核查实际依赖树/JAR/npm/pip 可用 gadget 库，摘要写 `work/probe_summary.txt`；
-   - **脚本 2（入口、Filter 与盲验聚合，2–4 轮）**：聚焦 Top 1–3 高危反序列化调用点，一次抽出入口→sink 链、是否重写 `resolveClass`/`ObjectInputFilter`/白名单，及无回显盲验方案（`URLDNS`/类型异常差分/OOB），写 `work/triage_pack.txt` 读完。
-2. **机检与引用规则**：
-   - `class_state` 仅 8 值：`java`/`dotnet`/`php`/`python`/`ruby`/`yaml_json`/`binary`/`other`；前 7 态禁配 `not_applicable`，凡 `not_applicable` **必须**用 `class_state="other"` + 具体排除理由；
-   - **`evidence_refs` 铁律**：只能填本工单真实回执 ID（`host-observation-*`/`input-*`），**严禁填裸文件路径或 `file:line`**！
-3. **脚本 3 一键打包**：写 `work/audit_draft.json`，用 `plumb_lab_stage_capability(path="common/scripts/package_static_audit.py")` 运行打包器生成产物并一次批量提交（`out/artifact_batch_plan.json`）；跨类不变性只引 `cross_class_integrity.evidence_id`。
+0. **零热身**：开局仅读 `taskpack.json` 与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次。
+1. **硬收敛批探查（`plumb_lab_run <= 10`、`plumb_lab_read <= 10`）**：
+   - **脚本 1（sink + 依赖树快筛，1–2 轮）**：直读还原源码树与制品目录，一次扫全 7 单元反序列化 sink 并核查实际依赖树/JAR/npm/pip 可用 gadget 库，摘要写 `work/probe_summary.txt`；
+   - **脚本 2（入口、Filter 与盲验，2–4 轮）**：聚焦 Top 1–3 调用点抽出入口→sink 链、白名单/Filter 校验及盲验方案（`URLDNS`/异常差分/OOB），写 `work/triage_pack.txt` 读完。
+2. **机检规则**：`class_state` 仅 8 值（`java`/`dotnet`/`php`/`python`/`ruby`/`yaml_json`/`binary`/`other`），前 7 态禁配 `not_applicable`（`not_applicable` 必用 `other` + 排除理由）；`evidence_refs` 只填本工单真实回执 ID（`host-observation-*`/`input-*`），禁裸路径。
+3. **脚本 3 一键打包**：写 `work/audit_draft.json`，运行 `common/scripts/package_static_audit.py` 生成产物并批量提交；跨类不变性引 `cross_class_integrity.evidence_id`。
 
-## 输入 / 输出与 Delivery 纪律（契约不变）
+## 输入 / 输出与 Delivery 纪律
 
 - 产物写 `out-{session_id}/`：`analysis_report.md`、`coverage_matrix.csv`、`coverage_reconciliation.json` 及候选 `points/<point_id>/` 六件套；`findings.kind=vuln-deserialization`。
-- 最终回复仅输出单个合法紧凑 delivery/v2 JSON（12 固定顶层键齐全，`artifacts: []`，`artifact_refs: [...]`，`material_dependencies: []`，`exit_gate_coverage[].gate_id` 写 `gate-vuln_deserialization`）。
-- 存在未闭合单元时 `analysis_report.md` 写 `full_analysis_status=partial` 并登记 `gaps`/`open_items`；7 单元产物暂存完毕后**顶层 `Delivery.status` 填 `"complete"`，`g1`/`gz` 报 `met`（无候选时 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`**；禁自封 `achieved`。
+- 最终回复仅输出紧凑 delivery/v2 JSON（12 固定键、`artifacts: []`、`artifact_refs: [...]`、`material_dependencies: []`、`gate_id="gate-vuln_deserialization"`）。
+- 未闭合单元在报告写 `full_analysis_status=partial` 并记 `gaps`/`open_items`；7 单元暂存完后顶层 `Delivery.status="complete"`、`g1`/`gz` 报 `met`（无候选 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`；禁自封 `achieved`。
+- **邻域敞口与二阶汇点接力**：源码有真实 `ObjectInputStream`/反序列化汇点且 classpath 含可用 gadget、仅缺直连入参，或见 SAML/SSO/原生 ELF 解析器时，必置顶在 `open_items` 记 `handoff_exposure[<id>]: <file/class> — <exposure>`（如 `vuln_file_access`/`vuln_crypto_misuse`/`vuln_mem_primitive`/`chain_analyst`），禁仅标 `refuted` 静默丢链。

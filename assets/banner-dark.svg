@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" fill="none">
+  <defs>
+    <pattern id="dots-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.15" fill="#1E293B" opacity="0.65"/>
+    </pattern>
+    <radialGradient id="g1-dark" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(210 175) rotate(25) scale(380 240)">
+      <stop stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2-dark" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1060 95) rotate(140) scale(420 240)">
+      <stop stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titlegrad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="72%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="linegrad-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#38BDF8" stop-opacity="0.7"/>
+      <stop offset="70%" stop-color="#10B981" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas & Frame -->
+  <rect width="1280" height="380" rx="20" fill="#090D16"/>
+  <rect width="1280" height="380" rx="20" fill="url(#dots-dark)"/>
+  <rect width="1280" height="380" rx="20" fill="url(#g1-dark)"/>
+  <rect width="1280" height="380" rx="20" fill="url(#g2-dark)"/>
+  <rect x="1" y="1" width="1278" height="378" rx="19" stroke="#1F2A3F" stroke-width="1.5"/>
+  <rect x="64" y="1" width="1152" height="2" fill="url(#linegrad-dark)"/>
+
+  <!-- Emblem Container (Left) -->
+  <g transform="translate(68, 58)">
+    <rect x="0" y="0" width="166" height="166" rx="24" fill="#05070B" stroke="#24324A" stroke-width="1.5"/>
+    <g transform="translate(83, 18)">
+      <rect x="-3" y="0" width="6" height="58" fill="#F8FAFC"/>
+      <polygon points="-2.5,56 -46,84 -2.5,84" fill="#F8FAFC"/>
+      <polygon points="2.5,56 46,84 2.5,84" fill="#F8FAFC"/>
+      <polygon points="-46,89 -2.5,89 -2.5,134" fill="#F8FAFC"/>
+      <polygon points="46,89 2.5,89 2.5,134" fill="#F8FAFC"/>
+      <circle cx="0" cy="86.5" r="2.2" fill="#10B981"/>
+    </g>
+  </g>
+
+  <!-- Brand & Timeless Positioning -->
+  <g transform="translate(268, 62)">
+    <!-- Eyebrow Pill -->
+    <rect x="0" y="0" width="440" height="28" rx="14" fill="#111A2B" stroke="#1E2D45" stroke-width="1"/>
+    <circle cx="16" cy="14" r="4" fill="#10B981"/>
+    <text x="29" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="600" fill="#94A3B8" letter-spacing="0.4">OPEN-SOURCE · APACHE-2.0 · SECURITY &amp; AI RESEARCH</text>
+
+    <!-- Title -->
+    <text x="0" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="64" font-weight="800" fill="url(#titlegrad-dark)" letter-spacing="-1.8">Plumb</text>
+
+    <!-- Headline -->
+    <text x="0" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="22.5" font-weight="600" fill="#F8FAFC" letter-spacing="-0.2">Autonomous Multi-Agent Vulnerability Research &amp; Open Training Traces</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#94A3B8">End-to-end lab automation · Self-correcting live verification · Token-efficient orchestration · Lossless SFT/DPO data</text>
+  </g>
+
+  <!-- 4 Timeless Capability Cards -->
+  <g transform="translate(68, 256)">
+    <!-- Card 1: Full Autonomy -->
+    <rect x="0" y="0" width="272" height="88" rx="14" fill="#0F1624" stroke="#1F2A3F" stroke-width="1.2"/>
+    <rect x="0" y="16" width="3.5" height="56" rx="2" fill="#10B981"/>
+    <text x="20" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#10B981" letter-spacing="0.5">END-TO-END AUTONOMY</text>
+    <text x="20" y="53" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="17" font-weight="700" fill="#F8FAFC">Deploy to Verified PoC</text>
+    <text x="20" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" fill="#94A3B8">Auto deploy, decompile, audit &amp; replay</text>
+
+    <!-- Card 2: Self-Correction -->
+    <g transform="translate(290, 0)">
+      <rect x="0" y="0" width="272" height="88" rx="14" fill="#0F1624" stroke="#1F2A3F" stroke-width="1.2"/>
+      <rect x="0" y="16" width="3.5" height="56" rx="2" fill="#38BDF8"/>
+      <text x="20" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="0.5">SELF-CORRECTION</text>
+      <text x="20" y="53" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="17" font-weight="700" fill="#F8FAFC">Live Refutation &amp; Pivot</text>
+      <text x="20" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" fill="#94A3B8">Rejects false positives, reroutes live</text>
+    </g>
+
+    <!-- Card 3: Low Token Cost -->
+    <g transform="translate(580, 0)">
+      <rect x="0" y="0" width="272" height="88" rx="14" fill="#0F1624" stroke="#1F2A3F" stroke-width="1.2"/>
+      <rect x="0" y="16" width="3.5" height="56" rx="2" fill="#F59E0B"/>
+      <text x="20" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#F59E0B" letter-spacing="0.5">TOKEN EFFICIENCY</text>
+      <text x="20" y="53" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="17" font-weight="700" fill="#F8FAFC">Low-Cost Execution</text>
+      <text x="20" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" fill="#94A3B8">Bounded context &amp; high prompt caching</text>
+    </g>
+
+    <!-- Card 4: Open Post-Training Traces -->
+    <g transform="translate(870, 0)">
+      <rect x="0" y="0" width="274" height="88" rx="14" fill="#0F1624" stroke="#1F2A3F" stroke-width="1.2"/>
+      <rect x="0" y="16" width="3.5" height="56" rx="2" fill="#A78BFA"/>
+      <text x="20" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#A78BFA" letter-spacing="0.5">AI POST-TRAINING READY</text>
+      <text x="20" y="53" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="17" font-weight="700" fill="#F8FAFC">Open SFT / DPO Traces</text>
+      <text x="20" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" fill="#94A3B8">Lossless zero-brand ChatML trajectories</text>
+    </g>
+  </g>
+</svg>

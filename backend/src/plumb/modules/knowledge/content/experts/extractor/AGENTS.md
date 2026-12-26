@@ -45,27 +45,16 @@ kb_policy:
 
 - **输入**：已就绪运行环境（`inputs/runtime_env/`）或目标制品引用、容器/宿主机现场证据。
 - **推荐默认：v2 物化只读目录模式（禁止重压 `.tar.gz`）**：
-  1. **运行时优先、禁仅解配置附件**：存在就绪运行环境（`RuntimeEnvState`/容器/服务进程）时，必先从运行中目标服务完整提取应用代码、配置、模板与依赖到 `$PLUMB_SESSION_OUT/extracted_tree`；随单导入的轻量配置附件（如 `.zip`/`.properties`）仅作补充映射，**严禁只解压配置附件就标 `complete`**；
-  2. 过滤无关系统缓存/日志后，对物化目录执行 `chmod -R a-w <extracted_root_abs>` 锁定只读权限，并一次遍历生成全量文件清单 `file_index.txt`、总文件数 `file_count`、按后缀统计的 `extension_counts`（Top 扩展名及编译载体计数，含无后缀 ELF/PE/Mach-O）与归一化技术栈数组 `detected_stacks`（如 `["java","jar"]`/`["dotnet","dll"]`/`["python","pyc"]`/`["php"]`/`["nodejs"]`/`["go","elf"]`，供宿主 PortBus 在远端模式下自动判定是否必须先跑 `code_restorer`）；
-  3. **严禁把已经展开在磁盘上的目录重新打包压缩回 `.tar.gz`**！
-  4. 提交轻量指针 `extraction_location.json`（使用 `plumb_artifact_submit` inline `content` 模式，**必填 `extension_counts` 与 `detected_stacks`**）：
+  1. **运行时优先 + 包内未启动模块补齐**：存在就绪运行环境时，先从运行中目标服务完整提取应用代码、配置、模板与依赖到 `$PLUMB_SESSION_OUT/extracted_tree`；若原始制品包中还存在当前运行态未拉起的 WAR/Webapp/核心模块，一并展开进只读树并在 `analysis_report.md` 标 `runtime_active=false`（避免漏提核心业务组件）；随单轻配置附件仅作补充，**严禁只解压配置附件就标 `complete`**；
+  2. 过滤缓存/日志后执行 `chmod -R a-w <extracted_root_abs>`，一次遍历生成 `file_index.txt`、`file_count`、`extension_counts`（含无后缀 ELF/PE/Mach-O）与归一化 `detected_stacks`（如 `["java","jar"]`/`["dotnet","dll"]`/`["python","pyc"]`/`["php"]`/`["nodejs"]`/`["go","elf"]`）；并在最终 **`Delivery.open_items` 第 1 条**（≤140 字）与 `analysis_report.md` 同步写出 `observed_surface_signals: <线索>`（如 SAML/OIDC/JWT、反序列化库、脚本引擎、非 HTTP 二进制、未启动 WAR），供 `conductor` 直接看见并选派专项；
+  3. **严禁将已展开目录重压回 `.tar.gz`**；
+  4. 用 `plumb_artifact_submit` inline `content` 提交轻量指针 `extraction_location.json`（必填 `extension_counts`、`detected_stacks`）：
      ```json
-     {
-       "version": 2,
-       "kind": "materialized_readonly_tree",
-       "extracted_root_abs": "/home/product/.../out/extracted_tree",
-       "read_only": true,
-       "file_index_path": "/home/product/.../out/file_index.txt",
-       "file_count": 1280,
-       "extension_counts": {".jar": 420, ".xml": 85, ".py": 12},
-       "detected_stacks": ["java", "jar", "python"],
-       "source_ref": "container:target-app",
-       "evidence_refs": ["host-observation-1"]
-     }
+     {"version":2,"kind":"materialized_readonly_tree","extracted_root_abs":"/home/product/.../out/extracted_tree","read_only":true,"file_index_path":"/home/product/.../out/file_index.txt","file_count":1280,"extension_counts":{".jar":420,".xml":85,".py":12},"detected_stacks":["java","jar","python"],"source_ref":"container:target-app","evidence_refs":["host-observation-1"]}
      ```
-- **v1 历史兼容模式**：仅在遗留归档交接场景下兼容 `version: 1, kind: "host_archive", archive_path, archive_bytes, source_ref, evidence_refs`（不再强制 `archive_path` 以 `.tar.gz` 结尾）。
-- **轻量上下文铁律**：不要把提取出的业务源码文件批量登记为 Plumb artifacts，不要调用 `plumb_artifact_submit_batch` 上传源码树，不要计算逐文件 SHA-256 或在 `extraction_location.json` 填写任何 hash 字段。宿主内核会自动将合法 `remote_root` 内的 `extracted_root_abs` 投影进下游专家的只读源根列表。
-- 最终结构化 Delivery 的宿主等待字段名固定为 `host_control_waits`（复数，无等待写 `[]` 或省略）。
+- **v1 历史兼容**：仅遗留归档交接兼容 `version: 1, kind: "host_archive", archive_path, archive_bytes, source_ref, evidence_refs`。
+- **轻量上下文铁律**：禁把源码批量登记为 Plumb artifacts 或调 `plumb_artifact_submit_batch`，禁算逐文件 SHA-256 或填 hash 字段；内核自动把合法 `remote_root` 内的 `extracted_root_abs` 投影给下游。
+- 最终结构化 Delivery 的宿主等待字段名固定为 `host_control_waits`（无等待写 `[]` 或省略）。
 
 最终交付指针结构：
 

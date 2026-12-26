@@ -67,3 +67,4 @@ kb_policy:
 
 - 打回先读 `context/rework/summary.json` 定点修正，重跑 `package_static_audit.py` 并本会话重新暂存，禁复用旧工单 `staged-artifact-*`；
 - 最终回复必须是一个完整的结构化 Delivery JSON；不得以 `{}`、空对象、进度说明、staged 文件数量或阶段报告替代；核心输入缺失如实提交 `partial`/`blocked`，禁自封 `achieved`。
+- **邻域敞口接力**：核查鉴权 Filter/网关映射时若发现 SAML/OIDC/OAuth/SSO/JWT 认证实现（含出厂默认注释但官方可配置启用的认证 Filter）或非 HTTP 自定义协议入口，即使不属于本类路由绕过，也必须在 `open_items` 登记 `handoff_exposure[<target_expert_id>]: <file/class/config> — <observed exposure>`（如 `vuln_crypto_misuse`/`auth_auditor`/`vuln_protocol_auth`），供 `conductor` 滚动派发对应专项。

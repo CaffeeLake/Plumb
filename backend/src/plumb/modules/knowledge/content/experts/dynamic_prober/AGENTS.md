@@ -64,6 +64,7 @@ kb_policy:
    - **CSRF / 登录 / 前置对象**：动态抓 Token 封装进脚本；用授权凭据/自注册建态并标 `requires_auth: <role>`；先调合法接口拿真实对象 ID 再测；
    - **路径/端口/格式与本地绑定**：对齐运行态端口、context path、Content-Type/XML；仅绑 `127.0.0.1` 时在实验机侧验证并标 `network_scope: local_only`；
    - **盲测与轻度过滤**：用无害侧信道（临时 marker 文件回查清理、服务端日志 marker、本机回环回调、受控延时对照），结合 sink 做 2–3 轮编码变体；
+   - **文件上传 / 路径穿越写文件深度核验**：对上传、任意文件写或目录穿越候选，不仅确认单层目录逃逸，还须在 `summary` 中明确记录当前进程写权限、穿越可达的最高基准根（如产品安装根、Web 容器 `webapp/` 或 `webapps/`、配置/脚本目录是否可写）以及是否需先发一次正常良性请求建出前置父目录，为下游 `chain_analyst` 一跳打通 RCE 提供完整输入；
    - **route bypass 专项（仅当 `source_expert_id == "vuln_route_bypass"` 或含 `route_bypass_method` 时激活；不影响 `vuln_code_exec`/`vuln_deserialization`/`vuln_sqli` 等单点 Sink 候选）**：
      - **作用域隔离**：单点 Sink 候选保持原有点对点验证不变；`vuln_route_bypass` 候选升级为“横切面路由变换规则验证 + 枚举该规则在当前实例上实际可打通的受保护接口清单”。
      - **基线有效性预检（禁因死靶标或 500/400 首包即判 `refuted`/`not_exists`）**：先对静态示例路径做 `unauthenticated_direct`（未认证直连）、`authenticated_baseline`（已认证基线）、`candidate_transformed`（混淆后未认证）三态对照，`exists` 须有**非状态码可归因证据**（禁单凭状态码判存在，禁声明 `bypassed`）。若 `candidate_transformed` 已明显脱离 `unauthenticated_direct`（如未认证直连为登录壳/重定向/401/403，而混淆路径返回 `500`/`400`、内层业务错误或非登录壳响应），说明外层门卫已被穿过；此时即使 `authenticated_baseline` 自身为 302（空体或需前置向导态）或 404，也**严禁直接判 `refuted`/`not_reproduced`**，必须查日志/修参数或立即进入基于已知接口清单的规则展开验证。
