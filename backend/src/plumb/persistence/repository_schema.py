@@ -96,8 +96,8 @@ def _build_expected_index_sqls() -> dict[str, str]:
     )
     out['records_lab_uncleaned'] = (
         "CREATE INDEX records_lab_uncleaned ON records "
-        "(collection, json_extract(body, '$.cleanup_confirmed'), id) "
-        "WHERE collection='lab_operations' AND json_extract(body, '$.cleanup_confirmed')=0"
+        "(collection, id) "
+        "WHERE collection='lab_operations' AND COALESCE(json_type(body, '$.cleanup_confirmed'), '')!='true'"
     )
     out['records_event_epoch'] = (
         "CREATE INDEX records_event_epoch ON records "
@@ -370,7 +370,10 @@ def _build_base_predicates(
         base_preds = ['collection=?']
         base_vals = [collection]
     if cleanup_confirmed is not None:
-        base_preds.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
+        if cleanup_confirmed:
+            base_preds.append("json_type(body, '$.cleanup_confirmed')='true'")
+        else:
+            base_preds.append("COALESCE(json_type(body, '$.cleanup_confirmed'), '')!='true'")
     if has_epoch:
         base_preds.append("json_type(body, '$.epoch') IS NOT NULL")
     if has_attempt:
@@ -433,3 +436,53 @@ def build_collection_query(
     if is_causal:
         return f"SELECT id, body, revision, {cseq_expr}, rowid FROM records{index} WHERE " + ' AND '.join(preds), vals
     return f"SELECT id, body, revision FROM records{index} WHERE " + ' AND '.join(preds) + ' ORDER BY id', vals
+
+
+def build_causal_header_query(
+    collection: str,
+    *,
+    has_created_seq: bool,
+    task_id=None,
+    kinds_tuple: tuple[str, ...] | None = None,
+    author=None,
+    session_id: str | None = None,
+) -> tuple[str, list]:
+    """Header-only causal query (zero ``body`` overflow-page I/O) for reverse latest-event lookup."""
+    preds, vals = _build_base_predicates(collection, task_id=task_id, author=author)
+    if kinds_tuple is not None:
+        preds.append("json_extract(body, '$.kind') IN (" + ','.join('?' for _ in kinds_tuple) + ')')
+        vals.extend(kinds_tuple)
+    if session_id is not None:
+        preds.append("json_extract(body, '$.session_id')=?")
+        vals.append(session_id)
+    cseq_expr = 'created_seq' if has_created_seq else 'NULL AS created_seq'
+    sql = f"SELECT id, NULL, 0, {cseq_expr}, rowid FROM records WHERE " + ' AND '.join(preds)
+    return sql, vals
+
+
+def record_sequence_key(record_id: str) -> tuple[str, int]:
+    prefix, _, suffix = record_id.rpartition('-')
+    return (prefix, int(suffix)) if suffix.isdigit() else (record_id, 0)
+
+
+def sort_causal_rows(rows: list[tuple]) -> None:
+    """Sort ``(id, body, revision, created_seq, rowid)`` rows in strict commit causal order."""
+    if not rows:
+        return
+    if all(row[3] is not None for row in rows):
+        rows.sort(key=lambda row: (row[3], row[4], record_sequence_key(row[0])))
+        return
+    prev_cseq = None
+    monotonic_with_rowid = True
+    for row in sorted(rows, key=lambda r: r[4]):
+        if row[3] is not None:
+            if prev_cseq is not None and row[3] < prev_cseq:
+                monotonic_with_rowid = False
+                break
+            prev_cseq = row[3]
+    if monotonic_with_rowid:
+        rows.sort(key=lambda row: (row[4], record_sequence_key(row[0])))
+    else:
+        rows.sort(key=lambda row: (
+            row[3] if row[3] is not None else row[4], row[4], record_sequence_key(row[0]),
+        ))

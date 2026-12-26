@@ -1,16 +1,22 @@
 """Project recorded cleanup by ownership; absence of a record is not a remote inspection."""
 
+from plumb.kernel.cleanup_confirmation import (
+    session_cleanup_confirmed_with_store, session_unconfirmed_cleanup_sources, verified_recovery_sessions,
+)
 from plumb.persistence.session_runtime import SessionRuntime
 
 
 def recorded_cleanup(store, evidence, task_id, supplied=None):
-    recovered = _recovered_sessions(store, task_id)
-    local = [_session(evidence, task_id, row['session_id'], recovered.get(row['session_id'])) for _, row, _ in
-             store._repo.list_collection('sessions', task_id=task_id)]
+    recovered = verified_recovery_sessions(store, evidence, task_id)
+    local = [
+        _session(store, evidence, task_id, row['session_id'], recovered.get(row['session_id']))
+        for _, row, _ in store._repo.list_collection('sessions', task_id=task_id)
+    ]
     layers = {'local_sessions': _layer(local)}
     for collection in ('lab_operations', 'application_resources'):
         rows = [{'id': identifier, 'session_id': row.get('session_id'),
-                 'status': row.get('status'), 'cleanup_confirmed': row.get('cleanup_confirmed'),
+                 'status': row.get('status'),
+                 'cleanup_confirmed': (True if row.get('cleanup_confirmed') is True else False),
                  'receipt_evidence_id': row.get('receipt_evidence_id')}
                 for identifier, row, _ in store._repo.list_collection(collection, task_id=task_id)]
         layers[collection] = _layer(rows)
@@ -39,24 +45,41 @@ def _layer(rows):
             'coverage': 'recorded_only' if rows else 'no_records'}
 
 
-def _recovered_sessions(store, task_id):
-    recovered = {}
-    for event in store.list_events(task_id, kinds=('recovery',)):
-        for attempt in event.get('attempts', ()):
-            if attempt.get('cleanup_confirmed') is True:
-                recovered[attempt['session_id']] = event.get('evidence_id')
-    return recovered
+def _after_failed_exit(runtime, recovery_ref):
+    # A recovery from a previous attempt cannot override a later failed local exit.
+    root = getattr(runtime.evidence, 'root', None)
+    if not recovery_ref or root is None:
+        return False
+    directory = root / runtime.task_id
+    try:
+        finished = (directory / f'{runtime.session_id}-process-finished.blob').stat().st_mtime_ns
+        return 0 < finished < (directory / f'{recovery_ref}.blob').stat().st_mtime_ns
+    except OSError:
+        return False
 
 
-def _session(evidence, task_id, session_id, recovery_ref):
+def _session(store, evidence, task_id, session_id, recovery_ref):
+    runtime = SessionRuntime(evidence, task_id, session_id) if evidence is not None else None
+    fail_unconfirmed, _, _ = session_unconfirmed_cleanup_sources(store, None, session_id)
     if evidence is None:
-        return {'session_id': session_id, 'cleanup_confirmed': None, 'receipt_evidence_ids': []}
-    runtime = SessionRuntime(evidence, task_id, session_id)
-    receipts = [(phase, runtime.read(phase)) for phase in ('native-goal', 'finished', 'result', 'not_started')]
+        return {
+            'session_id': session_id,
+            'cleanup_confirmed': False if fail_unconfirmed else None,
+            'receipt_evidence_ids': [],
+        }
+    receipts = [
+        (phase, runtime.read(phase))
+        for phase in ('native-goal', 'finished', 'result', 'settlement_busy', 'not_started')
+    ]
     available = [(phase, row) for phase, row in receipts if row is not None]
-    explicit = [row.get('cleanup_confirmed') for _, row in available if 'cleanup_confirmed' in row]
-    # Only an explicit recovery receipt supersedes an earlier cleanup failure.
-    confirmed = True if recovery_ref else False if False in explicit else True if True in explicit else None
+    explicit = {phase: row['cleanup_confirmed'] for phase, row in available if 'cleanup_confirmed' in row}
+    negatives = {phase for phase, value in explicit.items() if value is not True}
+    if fail_unconfirmed or negatives - {'finished'}:
+        confirmed = session_cleanup_confirmed_with_store(store, evidence, task_id, session_id)
+    elif 'finished' in negatives:
+        confirmed = _after_failed_exit(runtime, recovery_ref)
+    else:
+        confirmed = True if recovery_ref or explicit else None
     return {'session_id': session_id, 'cleanup_confirmed': confirmed,
-            'recovery_evidence_id': recovery_ref,
+            'recovery_evidence_id': recovery_ref if confirmed else None,
             'receipt_evidence_ids': [f'{session_id}-process-{phase}' for phase, _ in available]}

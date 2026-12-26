@@ -68,7 +68,7 @@ def publish_lead_material_index(store, ids, task_id, session_id, product_id, doc
     receipt = publish_product_material_index_document(
         document, sessions_root=store.sessions_root, product_id=product_id,
         task_id=task_id, work_order_id='', session_id=session_id, delivery_id='',
-        source='lead_plan')
+        source='lead_plan', store=store)
     store.append_event(ids.mint('evt'),
                         {**receipt, 'task_id': task_id, 'simulation': True})
     return receipt

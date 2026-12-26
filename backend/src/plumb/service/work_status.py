@@ -23,7 +23,7 @@ def work_phase(work, delivery):
     if work.status == 'waiting' and work.waiting_for == 'external_input':
         return 'external_input'
     if work.status == 'pending':
-        if work.waiting_for in ('startup_retry', 'provider_retry'):
+        if work.waiting_for in ('startup_retry', 'provider_retry', 'storage_retry', 'lab_cleanup'):
             return work.waiting_for
         if delivery and not (delivery.get('paused') or delivery.get('interrupted') or delivery.get('deferred')):
             return 'rework'

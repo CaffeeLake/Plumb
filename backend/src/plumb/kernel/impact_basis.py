@@ -1,6 +1,8 @@
 """Model-free kernel basis, plan-result, and material-baseline predicates."""
 
 from contextlib import contextmanager
+import hashlib
+import json
 import threading
 
 from plumb.contracts.environment import environment_for
@@ -10,7 +12,7 @@ from plumb.kernel.dialogue_admission import input_snapshot, input_wait_reason
 from plumb.kernel.effective_tags import runtime_environment_sensitive
 from plumb.kernel.execution import execution_block_reason
 from plumb.kernel.research_contract import enabled
-from plumb.kernel.store import list_task_events as _list_events
+from plumb.kernel.store import find_latest_task_event as _find_latest_event, list_task_events as _list_events
 from plumb.persistence.conversation_messages import pending_messages
 from plumb.persistence.leader_inputs import list_leader_inputs
 from plumb.persistence.supervision import report_inputs
@@ -107,8 +109,10 @@ def work_results(store, task_id):
 
 
 def latest_plan(store, task_id):
-    return next((row for row in reversed(_list_events(store, task_id, kinds=('plan',)))
-                 if row.get('kind') == 'plan' and not row.get('review_only')), None)
+    return _find_latest_event(
+        store, task_id, kinds=('plan',),
+        predicate=lambda row: row.get('kind') == 'plan' and not row.get('review_only'),
+    )
 
 
 def has_unplanned_results(store, task_id):
@@ -150,8 +154,12 @@ def _research_supervision_inputs(store, task_id, now, interval_s):
 def current_inputs(store, task_id, *, now=None, interval_s=None, events=None):
     now = SystemClock().now() if now is None else now
     if interval_s is None:
-        source_events = events if events is not None else _list_events(store, task_id, kinds=(TURN,))
-        turn = next((row for row in reversed(source_events) if row.get('kind') == TURN), {})
+        if events is not None:
+            turn = next((row for row in reversed(events) if row.get('kind') == TURN), {})
+        else:
+            turn = _find_latest_event(
+                store, task_id, kinds=(TURN,), predicate=lambda row: row.get('kind') == TURN,
+            ) or {}
         interval_s = turn.get('supervision_interval_s', 30.0)
     notes = {('note', index) for index in range(len(operator_notes(store, task_id)))}
     advice = {('lead', row['input_id']) for row in list_leader_inputs(store, task_id)
@@ -165,9 +173,20 @@ def current_inputs(store, task_id, *, now=None, interval_s=None, events=None):
 
 
 def turn_for(store, task_id, session_id, *, events=None):
-    source_events = events if events is not None else _list_events(store, task_id, kinds=(TURN,))
-    return next((row for row in reversed(source_events)
-                 if row.get('kind') == TURN and row['session_id'] == session_id), None)
+    from plumb.contracts.callable_compat import supports_kwarg
+
+    if events is not None:
+        return next((row for row in reversed(events)
+                     if row.get('kind') == TURN and row['session_id'] == session_id), None)
+    pred = lambda row: row.get('kind') == TURN and row.get('session_id') == session_id
+    finder = getattr(store, 'find_latest_event', None)
+    if callable(finder):
+        if supports_kwarg(finder, 'session_id'):
+            return finder(task_id, kinds=(TURN,), session_id=session_id, predicate=pred)
+        return finder(task_id, kinds=(TURN,), predicate=pred)
+    return _find_latest_event(
+        store, task_id, kinds=(TURN,), predicate=pred,
+    )
 
 
 def validity_basis(store, task_id, *, events=None):
@@ -206,6 +225,14 @@ def work_basis(work):
     return data
 
 
+def completed_work_basis_sentinel(basis: dict) -> dict:
+    """Compact SHA-256 digest for COMPLETED work orders in ``research_lead_turn``."""
+    digest = hashlib.sha256(
+        json.dumps(basis, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    return {'_completed_basis_sha256': digest}
+
+
 def pending_inputs(store, task_id, *, now=None, events=None):
     plan = latest_plan(store, task_id)
     observed = frozenset(tuple(row) for row in (plan or {}).get('planning_inputs', ()))
@@ -237,6 +264,8 @@ def hard_wait(store, task_id):
 
 def contract_matches_frozen(store, task_id: str, work_order_id: str, current_basis: dict,
                             frozen_candidate: dict, *, events=None) -> bool:
+    if isinstance(frozen_candidate, dict) and '_completed_basis_sha256' in frozen_candidate:
+        return completed_work_basis_sentinel(current_basis) == frozen_candidate
     if current_basis == frozen_candidate:
         return True
     source_events = (

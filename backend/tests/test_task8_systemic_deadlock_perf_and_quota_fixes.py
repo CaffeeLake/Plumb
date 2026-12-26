@@ -373,7 +373,8 @@ class TestGroup1SQLitePoolingIndexesWriteGateAndCompactRawResult(unittest.TestCa
 
         plan_lab = explain(
             "SELECT id, body, revision FROM records "
-            "WHERE collection='lab_operations' AND json_extract(body, '$.cleanup_confirmed')=0 ORDER BY id"
+            "WHERE collection='lab_operations' AND COALESCE(json_type(body, '$.cleanup_confirmed'), '')!='true' "
+            "ORDER BY id"
         )
         self.assertIn('records_lab_uncleaned', plan_lab)
 
@@ -430,8 +431,10 @@ class TestGroup1SQLitePoolingIndexesWriteGateAndCompactRawResult(unittest.TestCa
         self.assertEqual(len(delivs), 20)
         # Same thread reused the single pooled read-only connection across all 4 queries!
         self.assertEqual(len(set(seen_conns)), 1)
-        self.assertTrue(any("collection='lab_operations' AND json_extract(body, '$.cleanup_confirmed')=0" in s
-                            for s in statements))
+        self.assertTrue(any(
+            "collection='lab_operations' AND COALESCE(json_type(body, '$.cleanup_confirmed'), '')!='true'" in s
+            for s in statements
+        ))
         self.assertTrue(any('INDEXED BY records_work_order_id' in s for s in statements))
 
     def test_task_version_monotonic_on_inproc_and_cross_connection_writes(self):

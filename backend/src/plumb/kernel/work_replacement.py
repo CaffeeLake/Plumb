@@ -410,7 +410,7 @@ def _work_order_cleanup_confirmed(store, task_id: str, work_order_id: str, infli
     repo = getattr(store, '_repo', None)
     if repo is None:
         return False
-    for _sid, srow, _rev in repo.list_collection('sessions', task_id=task_id):
+    for _sid, srow, _rev in repo.list_collection('sessions', task_id=task_id, work_order_id=work_order_id):
         if not isinstance(srow, dict) or srow.get('work_order_id') != work_order_id:
             continue
         if srow.get('status') == statuses.SESSION_RUNNING:
@@ -418,13 +418,13 @@ def _work_order_cleanup_confirmed(store, task_id: str, work_order_id: str, infli
         sid = str(srow.get('session_id') or '')
         if sid:
             loaded_fail = repo.load('runtime_failures', sid)
-            if loaded_fail and isinstance(loaded_fail[0], dict) and loaded_fail[0].get('cleanup_confirmed') is False:
+            if loaded_fail and isinstance(loaded_fail[0], dict) and loaded_fail[0].get('cleanup_confirmed') is not True:
                 return False
-    for _op_id, op_row, _rev in repo.list_collection('lab_operations', task_id=task_id):
+    for _op_id, op_row, _rev in repo.list_collection('lab_operations', task_id=task_id, work_order_id=work_order_id):
         if isinstance(op_row, dict) and op_row.get('work_order_id') == work_order_id:
             if op_row.get('cleanup_confirmed') is not True:
                 return False
-    for _app_id, app_row, _rev in repo.list_collection('application_resources', task_id=task_id):
+    for _app_id, app_row, _rev in repo.list_collection('application_resources', task_id=task_id, work_order_id=work_order_id):
         if isinstance(app_row, dict) and app_row.get('work_order_id') == work_order_id:
             if app_row.get('cleanup_confirmed') is not True:
                 return False

@@ -3,6 +3,7 @@
 import json
 
 from plumb.kernel.research_contract import contract_for
+from plumb.kernel.store import find_latest_task_event
 
 VERSION = 6
 ACTIVATED = 'lead_protocol_activated'
@@ -13,8 +14,8 @@ def protocol_version(store, task_id):
     contract = contract_for(store, task_id)
     if contract is None:
         return 3
-    changes = store.list_events(task_id, kinds=(ACTIVATED,))
-    return changes[-1]['version'] if changes else contract.get('planning_contract_version', 4)
+    latest = find_latest_task_event(store, task_id, kinds=(ACTIVATED,))
+    return latest['version'] if latest else contract.get('planning_contract_version', 4)
 
 
 def activate_protocol(store, ids, task_id, now):
@@ -29,15 +30,28 @@ def activate_protocol(store, ids, task_id, now):
 
 def choices_for(store, session):
     source = session.repair_of_session_id or session.session_id
-    return next((row for row in store.list_events(session.task_id, kinds=(CHOICES,))
-                 if row['session_id'] == source), None)
-
-
-def freeze_choices(store, session, *, evidence=None):
-    if session.delivery_contract_version < 5:
+    repo = getattr(store, '_repo', None)
+    if repo is not None:
+        loaded = repo.load('events', 'lead-choices-' + source)
+        if loaded and isinstance(loaded[0], dict):
+            row = loaded[0]
+            if (row.get('kind') == CHOICES
+                    and row.get('task_id') == session.task_id
+                    and row.get('session_id') == source):
+                return row
         return None
+    return find_latest_task_event(
+        store, session.task_id, kinds=(CHOICES,),
+        predicate=lambda row: row.get('session_id') == source,
+    )
+
+
+def compute_choices(store, session, *, evidence=None) -> tuple[dict | None, bool]:
+    """Build planning choices without writing; returns ``(choices, is_new_to_persist)``."""
+    if session.delivery_contract_version < 5:
+        return None, False
     if previous := choices_for(store, session):
-        return previous
+        return previous, False
     if session.repair_of_session_id:
         raise ValueError('The original Lead session has no frozen planning choices.')
     from plumb.kernel.environment_responsibility import instance_choices
@@ -61,7 +75,13 @@ def freeze_choices(store, session, *, evidence=None):
             from plumb.kernel.port_material_catalog import material_navigation
 
             choices['materials'] = material_navigation(store, session.task_id)
-    store.append_event('lead-choices-' + session.session_id, choices)
+    return choices, True
+
+
+def freeze_choices(store, session, *, evidence=None):
+    choices, should_persist = compute_choices(store, session, evidence=evidence)
+    if should_persist and choices is not None:
+        store.append_event('lead-choices-' + session.session_id, choices)
     return choices
 
 

@@ -6,6 +6,7 @@ import threading
 from plumb.cli.i18n import is_en, tr
 from plumb.cli.leader_inputs import leader_input_text
 from plumb.cli.streaming_text import body_fragments, fragments, object_start, without_fence
+from plumb.contracts.card_copy import translate_system_text
 from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 from plumb.executor.structured_output import parse_object_with_span
 from plumb.cli.cleanup_display import cleanup_text, display_status, display_work_status
@@ -27,7 +28,10 @@ STATUS_LABELS = {
     'replaced': '已有显式替代工单', 'observed': '观察已记录', 'unobserved': '尚未观察',
     'stage_recorded': '前置事实已取得，专家报告仍须验收',
     'cleanup_pending': '清理待确认',
+    'settlement_busy_pending': '收尾回执待落库',
     'host_control': '等待内部协调条件解除',
+    'storage_retry': '本地存储繁忙退避重试中',
+    'halted': '随任务挂起',
 }
 STATUS_LABELS_EN = {
     'running': 'Running', 'pending': 'Pending', 'completed': 'Completed', 'blocked': 'Blocked',
@@ -39,7 +43,10 @@ STATUS_LABELS_EN = {
     'replaced': 'Superseded', 'observed': 'Observed', 'unobserved': 'Unobserved',
     'stage_recorded': 'Stage Recorded (Report Pending)',
     'cleanup_pending': 'Cleanup Unconfirmed',
+    'settlement_busy_pending': 'Receipt Pending',
     'host_control': 'Awaiting Host Coordination',
+    'storage_retry': 'Storage Backoff Retry',
+    'halted': 'Task Halted',
 }
 
 
@@ -153,6 +160,7 @@ _TERMINAL_CLASS_LABELS = {
     'waiting_external': '等待外部条件',
     'model_output_fault': '上游模型输出异常阻塞（空响应或损坏 JSON）',
     'internal_fault': '控制面或执行异常阻塞',
+    'cleanup_blocked': '等待远端清理回执核对',
     'paused': '已暂停',
     'cancelled': '已停止',
     'running': '运行中',
@@ -165,6 +173,7 @@ _TERMINAL_CLASS_LABELS_EN = {
     'waiting_external': 'Waiting on External Input',
     'model_output_fault': 'Blocked on Upstream Model Output Fault (Empty/Malformed JSON)',
     'internal_fault': 'Blocked on Control Plane / Execution Fault',
+    'cleanup_blocked': 'Suspended Awaiting Cleanup Receipt Verification',
     'paused': 'Paused',
     'cancelled': 'Stopped',
     'running': 'Running',
@@ -299,8 +308,11 @@ def health_summary_lines(state) -> list[str]:
             f'{latest.get("failure_kind", "planning_rejected")} ({len(hist_faults)} total, not blocking)',
         ))
     if isinstance(health, dict) and health.get('warnings'):
+        from plumb.contracts.card_copy import translate_system_text
+
         warn_texts = [
-            f'[{tr("告警", "WARN") if w.get("severity") in ("warn", "error") else tr("提示", "INFO")}] {w.get("message", "")}'
+            f'[{tr("告警", "WARN") if w.get("severity") in ("warn", "error") else tr("提示", "INFO")}] '
+            f'{translate_system_text(w.get("message", ""))}'
             for w in health['warnings']
         ]
         lines.append(tr('运行健康：', 'Health: ') + ' · '.join(warn_texts))
@@ -325,10 +337,12 @@ def status_text(state):
 
 
 def pause_text(state):
+    from plumb.contracts.card_copy import translate_system_text
+
     pause = state.get('pause')
     if not pause:
         return ''
-    text = tr('暂停来源：', 'Pause source: ') + pause['reason']
+    text = tr('暂停来源：', 'Pause source: ') + translate_system_text(pause['reason'])
     if pause.get('error_type'):
         text += tr(' 异常类型：', ' error type: ') + pause['error_type']
     return text
@@ -355,10 +369,14 @@ def concurrency_text(state):
         text += tr(f' · 返工 {scheduling["rework_count"]}', f' · Rework {scheduling["rework_count"]}')
     if scheduling.get('format_repair_count'):
         text += tr(f' · 格式修复 {scheduling["format_repair_count"]}', f' · Format Repair {scheduling["format_repair_count"]}')
-    reasons = dict.fromkeys(row['reason'] for row in scheduling.get('waiting', ())
-                            if row['kind'] in ('resource', 'capacity') and row.get('reason'))
+    reasons = dict.fromkeys(
+        row['reason'] for row in scheduling.get('waiting', ())
+        if row['kind'] in ('resource', 'capacity') and row.get('reason')
+    )
     if reasons:
-        text += ' · ' + ' / '.join(reasons)
+        from plumb.contracts.card_copy import translate_system_text
+
+        text += ' · ' + ' / '.join(translate_system_text(r) for r in reasons)
     return text
 
 
@@ -409,11 +427,29 @@ def report_text(report):
         lines.append(tr('仍需处理：\n', 'Open criteria:\n') + '\n'.join(f'- {row["criterion_id"]}' for row in pending))
     lines.append(usage_text(report.get('usage')))
     if report.get('stop_reason'):
-        lines.append(tr('停止原因：', 'Stop reason: ') + report['stop_reason'])
+        lines.append(tr('停止原因：', 'Stop reason: ') + translate_system_text(report['stop_reason']))
     return '\n\n'.join(lines)
 
 
+def _should_append_stop_reason(report, summary, planning, constrained) -> bool:
+    stop_rsn = report.get('stop_reason')
+    if not stop_rsn:
+        return False
+    already_explained = (
+        stop_rsn in summary.get('unresolved', [])
+        or (planning and stop_rsn in planning)
+        or any(stop_rsn in line for line in (constrained or ()))
+    )
+    if already_explained:
+        return False
+    return report['status'] in ('blocked', 'failed') or (
+        report['status'] in ('pausing', 'cancelling') and bool(report.get('cleanup_pending'))
+    )
+
+
 def conversation_reply(report):
+    from plumb.cli.constrained_display import constrained_lines
+
     summary = report.get('research_summary', {})
     lines = _delivery_sections(report)
     lines.extend(_research_results(summary, include_outstanding=False))
@@ -429,8 +465,6 @@ def conversation_reply(report):
             'No accepted evidenced research findings yet.',
         ))
     lines.extend(health_summary_lines(report))
-    from plumb.cli.constrained_display import constrained_lines
-
     if constrained := constrained_lines(summary):
         lines.extend(constrained)
     if zd := zero_day_text(report):
@@ -441,12 +475,10 @@ def conversation_reply(report):
         lines.append(cleanup)
     if report.get('pause'):
         lines.append(pause_text(report))
-    if (report.get('stop_reason') and (
-            report['status'] in ('blocked', 'failed')
-            or (report['status'] in ('pausing', 'cancelling') and report.get('cleanup_pending'))
-        )
-            and report['stop_reason'] not in summary.get('unresolved', [])):
-        lines.append(tr('当前阻塞：', 'Current blocker: ') + public_excerpt(report['stop_reason']))
+    if _should_append_stop_reason(report, summary, planning, constrained):
+        from plumb.contracts.card_copy import translate_system_text
+
+        lines.append(tr('当前阻塞：', 'Current blocker: ') + public_excerpt(translate_system_text(report['stop_reason'])))
     goal = report.get('goal')
     if goal and goal['verified']:
         lines.append(tr('原始目标已通过独立验收。', 'Original Goal independently verified.'))
@@ -469,13 +501,86 @@ def _delivery_sections(report, *, details=False):
     return [section for section in sections if section]
 
 
+def _report_cleanup_and_archive_facts(report: dict) -> tuple[str, bool]:
+    if report.get('cleanup_pending'):
+        return 'unconfirmed', False
+    for fail in (report.get('execution_failures') or ()):
+        if not isinstance(fail, dict) or fail.get('retry_state') in ('resolved', 'superseded'):
+            continue
+        if fail.get('retry_state') == 'cleanup_pending' or (
+            fail.get('cleanup_confirmed') is not True and not fail.get('recovery_cleanup_confirmed')
+        ):
+            return 'unconfirmed', False
+    rs = report.get('research_summary') if isinstance(report.get('research_summary'), dict) else {}
+    constrained = rs.get('constrained_report') if isinstance(rs.get('constrained_report'), dict) else {}
+    settlement = report.get('settlement') if isinstance(report.get('settlement'), dict) else {}
+    cleanup_candidates = (
+        settlement.get('cleanup'),
+        report.get('cleanup'),
+        rs.get('cleanup'),
+        constrained.get('cleanup'),
+    )
+    saw_confirmed = False
+    for cl in cleanup_candidates:
+        if not isinstance(cl, dict):
+            continue
+        if cl.get('cleanup_confirmed') is False or cl.get('status') == 'unconfirmed':
+            return 'unconfirmed', False
+        if cl.get('cleanup_confirmed') is True or cl.get('status') == 'confirmed':
+            saw_confirmed = True
+    cleanup_status = 'confirmed' if saw_confirmed else 'unknown'
+    planning = report.get('planning') if isinstance(report.get('planning'), dict) else {}
+    plan_sid = planning.get('session_id')
+    archived_ok = False
+    if planning.get('failure_kind') == 'repository_busy' and plan_sid:
+        for fail in (report.get('execution_failures') or ()):
+            if isinstance(fail, dict) and fail.get('session_id') == plan_sid:
+                if fail.get('model_turn_completed') is True or fail.get('phase') == 'settlement':
+                    archived_ok = True
+                    break
+    return cleanup_status, archived_ok
+
+
 def _next_step(report):
     if cleanup := report.get('cleanup_pending'):
+        from plumb.contracts.card_copy import translate_system_text
+
+        rec = translate_system_text(cleanup['recovery'])
         return tr(
-            '下一步：' + cleanup['recovery']
+            '下一步：' + rec
             + ' 确认实验机状态后输入 /continue 重新核对清理回执并继续剩余闭环；输入 /report 查看未确认操作与已落盘产物路径。',
-            'Next step: ' + cleanup['recovery']
+            'Next step: ' + rec
             + ' Verify lab host reachability then run /continue to reconcile cleanup; run /report for unconfirmed ops & artifact paths.',
+        )
+    cleanup_status, archived_ok = _report_cleanup_and_archive_facts(report)
+    if cleanup_status == 'unconfirmed':
+        return tr(
+            '下一步：检测到未确认的执行或资源清理回执。确认实验机状态后输入 /continue 重新核对清理回执；输入 /report 查看未确认操作与产物路径。',
+            'Next step: Unconfirmed execution or resource cleanup receipts remain. Verify lab host state then run /continue to reconcile cleanup; run /report for details.',
+        )
+    planning_kind = (report.get('planning') or {}).get('failure_kind')
+    if report['status'] == 'blocked' and planning_kind in (
+        'repository_busy', 'empty_model_output', 'malformed_model_output',
+    ):
+        arch_zh = '本轮输出已落盘归档且已提交记录完整保留' if archived_ok else '已提交的研究记录完整保留'
+        arch_en = (
+            'Current turn output is archived on disk and committed records remain intact'
+            if archived_ok
+            else 'Committed research records remain intact'
+        )
+        clean_zh = (
+            '，已登记清理回执已核实。'
+            if cleanup_status == 'confirmed'
+            else '，当前无未确认的已登记清理阻塞（总体清理状态未知，恢复时将重新核对）。'
+        )
+        clean_en = (
+            ', and tracked cleanup receipts are verified.'
+            if cleanup_status == 'confirmed'
+            else ', with no unconfirmed tracked cleanup blockers (overall cleanup state is unknown and will be rechecked on resume).'
+        )
+        return tr(
+            f'下一步：{arch_zh}{clean_zh}输入 /continue（或按 Shift+Tab 确认上方恢复卡片）可从当前已提交断点继续剩余研究；输入 /doctor 可查看 SQLite 锁耗时诊断，输入 /report 查看完整报告。',
+            f'Next step: {arch_en}{clean_en} Run /continue (or approve the top recovery card via Shift+Tab) to resume remaining work orders from the committed checkpoint; run /doctor for SQLite lock diagnostics or /report for full details.',
         )
     steps_zh = {'paused': '研究已暂停。输入 /continue 可从当前记录继续研究。',
                 'blocked': '研究遇到阻塞，尚未完成。先解决上述阻塞，再继续未完成的研究。',
@@ -516,12 +621,23 @@ def _execution_issues(report, *, details=False):
     rows = []
     for failure in failures:
         owner = expert_title(failure['expert_id']) if details else short_expert_title(failure['expert_id'])
-        phase = tr('初始化握手', 'initialize handshake') if failure['phase'] == 'initialize' else failure['phase']
+        raw_phase = failure.get('phase') or 'execution'
+        if raw_phase == 'initialize':
+            phase = tr('初始化握手', 'initialize handshake')
+        elif raw_phase == 'settlement':
+            phase = tr('结果结算落库', 'result settlement')
+        elif raw_phase == 'preparation':
+            phase = tr('启动准备落库', 'session preparation')
+        else:
+            phase = raw_phase
         if failure.get('error_kind') == 'provider_rate_limit':
             phase = tr('服务商限流', 'provider rate limit')
+        elif failure.get('error_kind') == 'repository_busy' and raw_phase not in ('settlement', 'preparation'):
+            phase = tr('本地状态库写锁繁忙', 'local state DB write busy')
         state = states.get(failure['retry_state'], failure['retry_state'])
         identity = f' · {failure["session_id"]}' if details else ''
-        reason = failure['reason'] if details else public_excerpt(failure['reason'])
+        tr_reason = translate_system_text(failure['reason'])
+        reason = tr_reason if details else public_excerpt(tr_reason)
         rows.append(tr(
             f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}',
             f'- {owner}{identity} · {phase}: {state}.\n  Reason: {reason}',
@@ -702,9 +818,11 @@ def _outstanding_summary(summary, details):
 
 def _outstanding_text(row):
     from plumb.cli.terminal_progress import stage_name
+    from plumb.contracts.card_copy import translate_system_text
 
     stage = stage_name(row['stage'])
-    reason = row.get('wait_reason') or status_label(row.get('phase', row['status']))
+    raw_reason = row.get('wait_reason')
+    reason = translate_system_text(raw_reason) if raw_reason else status_label(row.get('phase', row['status']))
     upstream = row.get('upstream_work_order_ids', [])
     sep = tr('、', ', ')
     details = (tr(' 上游：', ' Upstream: ') + sep.join(upstream) + tr('。', '.')) if upstream else ''

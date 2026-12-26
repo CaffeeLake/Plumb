@@ -1,5 +1,6 @@
 """A final impact decision covers only the inputs frozen for its research Lead."""
 
+from plumb.kernel import statuses
 from plumb.kernel.effective_tags import runtime_environment_sensitive
 from plumb.kernel.impact_basis import (
     DECISION,
@@ -13,6 +14,7 @@ from plumb.kernel.impact_basis import (
     action_refusal,
     admission_read_scope,
     approved,
+    completed_work_basis_sentinel,
     contract_matches_frozen,
     current_inputs,
     hard_wait,
@@ -30,22 +32,39 @@ from plumb.kernel.impact_basis import (
 from plumb.kernel.research_contract import enabled
 
 
-def freeze_turn(store, ids, session, *, now, interval_s):
+def build_turn_payload(store, session, *, now, interval_s):
     if not enabled(store, session.task_id) or session.repair_of_session_id:
         return None
-    identifier = ids.mint('lead-turn')
     works = [row.record for row in store.list_work_orders(session.task_id)
              if row.record.status in IMPACT_CANDIDATE_STATUSES]
-    event = {'id': identifier, 'kind': TURN, 'task_id': session.task_id,
-             'session_id': session.session_id, 'lease_owner': session.lease_owner,
-             'format_revision': session.format_revision, 'recorded_at': now,
-             'supervision_interval_s': interval_s,
-             'inputs': [list(item) for item in sorted(current_inputs(
-                 store, session.task_id, now=now, interval_s=interval_s), key=repr)],
-             'basis': validity_basis(store, session.task_id),
-             'candidates': {work.work_order_id: work_basis(work) for work in works},
-             'candidate_states': {work.work_order_id: work.status for work in works},
-             'simulation': True}
+    candidates = {
+        work.work_order_id: (
+            completed_work_basis_sentinel(work_basis(work))
+            if work.status == statuses.COMPLETED
+            else work_basis(work)
+        )
+        for work in works
+    }
+    return {
+        'kind': TURN, 'task_id': session.task_id,
+        'session_id': session.session_id, 'lease_owner': session.lease_owner,
+        'format_revision': session.format_revision, 'recorded_at': now,
+        'supervision_interval_s': interval_s,
+        'inputs': [list(item) for item in sorted(current_inputs(
+            store, session.task_id, now=now, interval_s=interval_s), key=repr)],
+        'basis': validity_basis(store, session.task_id),
+        'candidates': candidates,
+        'candidate_states': {work.work_order_id: work.status for work in works},
+        'simulation': True,
+    }
+
+
+def freeze_turn(store, ids, session, *, now, interval_s):
+    payload = build_turn_payload(store, session, now=now, interval_s=interval_s)
+    if payload is None:
+        return None
+    identifier = ids.mint('lead-turn')
+    event = {'id': identifier, **payload}
     store.append_event(identifier, event)
     return event
 

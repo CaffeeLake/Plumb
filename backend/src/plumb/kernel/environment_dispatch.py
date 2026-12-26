@@ -67,3 +67,66 @@ def dispatch_block_reason(store, work):
     if state and phase == 'deployment' and compatibility_status(state) != 'compatible':
         return '等待兼容性准备与实际环境观测确认，再执行安装或复用方案。'
     return ''
+
+
+def active_environment_holds(store) -> list[dict]:
+    """Return unreleased cross-task ``environment_change_held`` event bodies."""
+    events = store._repo.list_collection(
+        'events', kinds=('environment_change_held', 'environment_change_released'),
+    )
+    if not events:
+        return []
+    released = {row['hold_id'] for _, row, _ in events if row.get('kind') == 'environment_change_released'}
+    return [
+        row for _, row, _ in events
+        if row.get('kind') == 'environment_change_held' and row.get('hold_id') not in released
+    ]
+
+
+def should_invalidate_environment_on_control(
+    store,
+    task_id: str,
+    *,
+    include_uncleaned_ops: bool = True,
+) -> bool:
+    """Return True when pause/takeover interrupts an environment-mutating or uncleaned action."""
+    from plumb.contracts.io_registry import PortType
+    from plumb.kernel.effective_tags import ENVIRONMENT_CHANGING_EXPERTS, is_environment_changing
+    from plumb.kernel.port_bus import list_packets
+
+    env_state = environment_for(store, task_id)
+    env_ready = (
+        bool(env_state and (env_state.get('status') == 'ready' or env_state.get('service_ready') is True))
+        or bool(list_packets(store, task_id, port_type=PortType.RUNTIME_ENV_STATE))
+    )
+    if not env_ready:
+        return True
+
+    for stored_sess in store.list_inflight_sessions():
+        sess = stored_sess.record
+        if sess.task_id != task_id or sess.role != 'expert':
+            continue
+        wo_stored = store.load_work_order(sess.work_order_id)
+        if wo_stored is None:
+            continue
+        work = wo_stored.record
+        if is_environment_changing(work) or work.expert_id in ENVIRONMENT_CHANGING_EXPERTS:
+            return True
+
+    if any(h.get('task_id') == task_id for h in active_environment_holds(store)):
+        return True
+
+    if include_uncleaned_ops:
+        from plumb.kernel.attempt_execution import has_unreconciled_task_failure_cleanups
+
+        for _key, row, _rev in store._repo.list_collection('application_resources', task_id=task_id):
+            if row.get('cleanup_confirmed') is not True:
+                return True
+        for _key, row, _rev in store._repo.list_collection(
+                'lab_operations', task_id=task_id, cleanup_confirmed=False):
+            if row.get('cleanup_confirmed') is not True:
+                return True
+        if has_unreconciled_task_failure_cleanups(store, task_id):
+            return True
+
+    return False

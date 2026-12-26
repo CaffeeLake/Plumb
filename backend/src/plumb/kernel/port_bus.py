@@ -1818,7 +1818,6 @@ def build_planner_view(
             _env_state = environment_for(store, task_id)
             env_needs_reverify = bool(
                 isinstance(_env_state, dict)
-                and not lead_managed(_env_state)
                 and _env_state.get('needs_reverify')
             )
         except Exception:

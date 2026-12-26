@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import csv
+import hashlib
 import io
 import json
 from pathlib import PurePosixPath
@@ -20,6 +21,7 @@ from plumb.kernel.port_bus import (
 )
 from plumb.kernel.port_gate import extract_packet_capabilities_and_meta
 from plumb.kernel.vuln_ledger import VulnLedgerReducer
+from plumb.persistence.write_gate import RepositoryBusy, run_settlement_write
 
 _REGISTRY_PRODUCER_EXPERTS = frozenset({
     'dynamic_prober',
@@ -42,9 +44,43 @@ def _active_deferred_queue() -> list | None:
     return stack[-1] if stack else None
 
 
+def clear_active_deferred_exports() -> None:
+    queue = _active_deferred_queue()
+    if queue is not None:
+        queue.clear()
+
+
+from plumb.kernel.store import active_tx_repo as _active_tx_repo
+
+
+def _root_store_for_post_commit(store):
+    repo = getattr(store, '_repo', None) if store is not None else None
+    if repo is None:
+        return store
+    parent = getattr(repo, '_parent_repo', None)
+    if parent is not None:
+        from plumb.kernel.store import KernelStore
+
+        return KernelStore(parent)
+    return store
+
+
+def _register_tx_deferred_exports(tx_repo, store, evidence, ids, items: Sequence[tuple]) -> None:
+    tx_queue = getattr(tx_repo, '_deferred_port_exports', None)
+    if tx_queue is None:
+        tx_queue = []
+        tx_repo._deferred_port_exports = tx_queue
+    tx_queue.extend(items)
+    root_store = _root_store_for_post_commit(store)
+    tx_repo.register_post_commit(
+        'port_disk_exports',
+        lambda q=tx_queue, rs=root_store, ev=evidence, id_seq=ids: _flush_deferred_exports(rs, ev, id_seq, q),
+    )
+
+
 @contextmanager
 def defer_port_disk_exports(store, evidence, ids):
-    """Defer fsync-heavy registry/0day disk exports until after the primary DB transaction commits."""
+    """Defer fsync-heavy registry/0day disk exports until after the outermost DB transaction commits."""
     stack = getattr(_DEFERRED_EXPORTS, 'stack', None)
     if stack is None:
         stack = []
@@ -59,24 +95,53 @@ def defer_port_disk_exports(store, evidence, ids):
     finally:
         stack.pop()
     if is_outermost and succeeded and queue:
-        _flush_deferred_exports(store, evidence, ids, queue)
+        tx_repo = _active_tx_repo(store)
+        if tx_repo is not None:
+            _register_tx_deferred_exports(tx_repo, store, evidence, ids, queue)
+        else:
+            _flush_deferred_exports(_root_store_for_post_commit(store), evidence, ids, queue)
 
 
 def _flush_deferred_exports(store, evidence, ids, queue: list) -> None:
+    items = list(queue)
+    queue.clear()
+    ordered = [
+        *[it for it in items if it[0] == 'vuln_registry'],
+        *[it for it in items if it[0] != 'vuln_registry'],
+    ]
     seen: set[tuple] = set()
-    for kind, work, extra in queue:
-        key = (kind, getattr(work, 'task_id', ''), getattr(work, 'work_order_id', ''),
-               extra.get('product_id', ''), extra.get('epoch', 0))
+    for kind, work, extra in ordered:
+        key = (
+            kind,
+            extra.get('task_id') or getattr(work, 'task_id', ''),
+            getattr(work, 'work_order_id', ''),
+            extra.get('product_id', ''),
+            extra.get('epoch', 0),
+            bool(extra.get('record_empty', False)),
+        )
         if key in seen:
             continue
         seen.add(key)
-        if kind == 'vuln_registry':
-            _materialize_and_publish_vuln_registry(
-                store, evidence, ids, work,
-                product_id=extra['product_id'], epoch=extra['epoch'],
-            )
-        elif kind == 'zero_day':
-            _maybe_stream_export_zero_days(store, evidence, ids, work)
+        try:
+            if kind == 'vuln_registry':
+                _materialize_and_publish_vuln_registry(
+                    store, evidence, ids, work,
+                    product_id=extra['product_id'], epoch=extra['epoch'],
+                )
+            elif kind == 'zero_day':
+                _maybe_stream_export_zero_days(store, evidence, ids, work)
+            elif kind == 'zero_day_explicit':
+                export_and_record_zero_days(
+                    store,
+                    evidence,
+                    ids,
+                    extra['task_id'],
+                    work=work,
+                    record_empty=bool(extra.get('record_empty', False)),
+                )
+        except RepositoryBusy:
+            # Primary delivery already committed; terminal goal publication re-verifies fail-closed.
+            continue
 
 
 def has_port_bus(store, task_id: str) -> bool:
@@ -336,22 +401,71 @@ def publish_delivery_ports_and_ledger(
     return published_packets
 
 
+def _mark_vuln_registry_scheduled(tx_repo, work, *, product_id: str, epoch: int) -> None:
+    """Record a zero-DDL scheduled marker inside ``REGISTRY_COLLECTION`` within the primary transaction."""
+    if tx_repo is None or not product_id:
+        return
+    from plumb.kernel.validated_vulnerability_registry import REGISTRY_COLLECTION
+
+    load_fn = getattr(tx_repo, 'load', None)
+    save_fn = getattr(tx_repo, 'save', None)
+    if not (callable(load_fn) and callable(save_fn)):
+        return
+    existing = load_fn(REGISTRY_COLLECTION, product_id)
+    if isinstance(existing, tuple) and len(existing) == 2 and isinstance(existing[0], dict):
+        prev_doc, prev_rev = existing[0], existing[1]
+        updated = {
+            **prev_doc,
+            'product_id': product_id,
+            'publication_scheduled': True,
+            'last_scheduled_task_id': getattr(work, 'task_id', '') or prev_doc.get('last_scheduled_task_id', ''),
+            'last_scheduled_work_order_id': getattr(work, 'work_order_id', '') or prev_doc.get('last_scheduled_work_order_id', ''),
+            'last_scheduled_epoch': epoch,
+        }
+        save_fn(REGISTRY_COLLECTION, product_id, updated, prev_rev)
+    else:
+        save_fn(
+            REGISTRY_COLLECTION,
+            product_id,
+            {
+                'product_id': product_id,
+                'publication_scheduled': True,
+                'last_scheduled_task_id': getattr(work, 'task_id', ''),
+                'last_scheduled_work_order_id': getattr(work, 'work_order_id', ''),
+                'last_scheduled_epoch': epoch,
+            },
+            0,
+        )
+
+
 def _schedule_vuln_registry(store, evidence, ids, work, *, product_id: str, epoch: int) -> None:
+    item = ('vuln_registry', work, {'product_id': product_id, 'epoch': epoch})
+    tx_repo = _active_tx_repo(store)
+    if tx_repo is not None:
+        _mark_vuln_registry_scheduled(tx_repo, work, product_id=product_id, epoch=epoch)
     queue = _active_deferred_queue()
     if queue is not None:
-        queue.append(('vuln_registry', work, {'product_id': product_id, 'epoch': epoch}))
+        queue.append(item)
+        return
+    if tx_repo is not None:
+        _register_tx_deferred_exports(tx_repo, store, evidence, ids, (item,))
         return
     _materialize_and_publish_vuln_registry(
-        store, evidence, ids, work, product_id=product_id, epoch=epoch,
+        _root_store_for_post_commit(store), evidence, ids, work, product_id=product_id, epoch=epoch,
     )
 
 
 def _schedule_zero_day_export(store, evidence, ids, work) -> None:
+    item = ('zero_day', work, {})
     queue = _active_deferred_queue()
     if queue is not None:
-        queue.append(('zero_day', work, {}))
+        queue.append(item)
         return
-    _maybe_stream_export_zero_days(store, evidence, ids, work)
+    tx_repo = _active_tx_repo(store)
+    if tx_repo is not None:
+        _register_tx_deferred_exports(tx_repo, store, evidence, ids, (item,))
+        return
+    _maybe_stream_export_zero_days(_root_store_for_post_commit(store), evidence, ids, work)
 
 
 def promote_provisional_packets(store, evidence, ids, source_work, delivery_id: str) -> None:
@@ -412,12 +526,27 @@ def _maybe_stream_export_zero_days(store, evidence, ids, work) -> None:
     if expert_id not in _ZERO_DAY_CLOSURE_EXPERTS:
         if expert_id not in ('review_falsifier', 'dynamic_prober'):
             return
-        if not store.list_events(task_id, kinds=('zero_day_exported',)):
+        from plumb.kernel.zero_day_exporter import read_zero_day_outputs
+
+        has_prior_export = bool(store.list_events(task_id, kinds=('zero_day_exported',))) or (
+            read_zero_day_outputs(store, task_id).get('finding_count', 0) > 0
+        )
+        if not has_prior_export:
             return
     export_and_record_zero_days(store, evidence, ids, task_id, work=work)
 
 
 def export_and_record_zero_days(store, evidence, ids, task_id, *, work=None, record_empty=False):
+    tx_repo = _active_tx_repo(store)
+    if tx_repo is not None:
+        _register_tx_deferred_exports(
+            tx_repo,
+            store,
+            evidence,
+            ids,
+            (('zero_day_explicit', work, {'task_id': task_id, 'record_empty': bool(record_empty)}),),
+        )
+        return None
     from plumb.kernel.product_findings import ProductFindingsError
     from plumb.kernel.publication_status import publication_source_basis, record_publication_diagnostic
     from plumb.kernel.zero_day_exporter import ZeroDayExportError, export_zero_day_outputs
@@ -426,9 +555,18 @@ def export_and_record_zero_days(store, evidence, ids, task_id, *, work=None, rec
     try:
         export_res = export_zero_day_outputs(store=store, evidence=evidence, task_id=task_id)
     except Exception as error:
-        record_publication_diagnostic(store, ids, task_id, basis, status='failed', reason=str(error),
-                                      diagnostics=[{'code': type(error).__name__, 'reason': str(error)}],
-                                      work=work)
+        run_settlement_write(
+            lambda: record_publication_diagnostic(
+                store,
+                ids,
+                task_id,
+                basis,
+                status='failed',
+                reason=str(error),
+                diagnostics=[{'code': type(error).__name__, 'reason': str(error)}],
+                work=work,
+            )
+        )
         expected = (OSError, UnicodeError, json.JSONDecodeError, csv.Error,
                     ProductFindingsError, ZeroDayExportError)
         if not isinstance(error, expected):
@@ -485,37 +623,54 @@ def record_publication_result(store, ids, task_id, basis, result, *, work=None, 
     )
 
     diagnostics = export_diagnostics(result)
-    with store.transaction() as transaction:
-        # Disk export runs outside the acceptance transaction; late sources cannot inherit its success.
-        current_basis = publication_source_basis(transaction, task_id)
-        outdated = basis != current_basis
-        if outdated:
-            diagnostics.append({'code': 'publication_sources_changed', 'reason': _SOURCES_CHANGED,
-                                'current_source_basis': current_basis})
-        events = transaction.list_events(task_id, kinds=PUBLICATION_EVENTS)
-        active, retracted = _export_pairs(events)
-        for item in result.get('retracted_findings', ()):
-            if (item['directory_path'], item.get('poc_sha256', '')) not in retracted:
-                append_publication_event(transaction, ids, _retracted_event(task_id, work, basis, item))
-        latest = latest_publication_result(events, basis)
-        needs_result = (latest is None or latest['kind'] != 'zero_day_exported'
-                        or latest.get('diagnostics', []) != diagnostics
-                        or latest.get('publication_exported_count') != result['exported_count'])
-        for item in result.get('findings', ()):
-            pair = (item['directory_path'], item.get('poc_sha256', ''))
-            if pair not in active or needs_result:
-                append_publication_event(transaction, ids,
-                    _published_event(task_id, work, basis, result, item, diagnostics, outdated=outdated))
-                needs_result = False
-        if not result['exported_count'] and (outdated or record_empty or has_publication_sources(basis)):
-            reason = '; '.join(dict.fromkeys(row['reason'] for row in diagnostics))
-            if not reason and not has_publication_sources(basis):
-                reason = '本次检查没有可发布候选：已接纳的 chain/poc/report 作者来源尚未齐备。'
-            record_publication_diagnostic(
-                transaction, ids, task_id, basis,
-                status='outdated' if outdated else 'blocked' if diagnostics else 'empty',
-                reason=reason or 'No findings meet strict publication requirements.',
-                diagnostics=diagnostics, work=work)
+    def _write_pub_once():
+        with store.transaction(label='port_publication.record_result') as transaction:
+            # Disk export runs outside the acceptance transaction; late sources cannot inherit its success.
+            current_basis = publication_source_basis(transaction, task_id)
+            outdated = basis != current_basis
+            local_diag = list(diagnostics)
+            if outdated:
+                local_diag.append({'code': 'publication_sources_changed', 'reason': _SOURCES_CHANGED,
+                                   'current_source_basis': current_basis})
+            events = transaction.list_events(task_id, kinds=PUBLICATION_EVENTS)
+            active, retracted = _export_pairs(events)
+            for item in result.get('retracted_findings', ()):
+                if (item['directory_path'], item.get('poc_sha256', '')) not in retracted:
+                    append_publication_event(transaction, ids, _retracted_event(task_id, work, basis, item))
+            latest = latest_publication_result(events, basis)
+            needs_result = (latest is None or latest['kind'] != 'zero_day_exported'
+                            or latest.get('diagnostics', []) != local_diag
+                            or latest.get('publication_exported_count') != result['exported_count'])
+            for item in result.get('findings', ()):
+                pair = (item['directory_path'], item.get('poc_sha256', ''))
+                if pair not in active or needs_result:
+                    append_publication_event(transaction, ids,
+                        _published_event(task_id, work, basis, result, item, local_diag, outdated=outdated))
+                    needs_result = False
+            if not result['exported_count'] and (outdated or record_empty or has_publication_sources(basis)):
+                reason = '; '.join(dict.fromkeys(row['reason'] for row in local_diag))
+                if not reason and not has_publication_sources(basis):
+                    reason = '本次检查没有可发布候选：已接纳的 chain/poc/report 作者来源尚未齐备。'
+                record_publication_diagnostic(
+                    transaction, ids, task_id, basis,
+                    status='outdated' if outdated else 'blocked' if local_diag else 'empty',
+                    reason=reason or 'No findings meet strict publication requirements.',
+                    diagnostics=local_diag, work=work)
+
+    run_settlement_write(_write_pub_once)
+
+
+def _active_registry_packet_matches_basis(store, task_id: str, expected_basis: list) -> bool:
+    if not task_id:
+        return True
+    active_pkts = [
+        p for p in list_packets(store, task_id, port_type=PortType.VALIDATED_VULN_REGISTRY)
+        if p.status == PACKET_ACCEPTED
+    ]
+    if not active_pkts:
+        return False
+    meta = active_pkts[-1].summary_meta or {}
+    return meta.get('source_basis') == expected_basis
 
 
 def _materialize_and_publish_vuln_registry(
@@ -527,57 +682,262 @@ def _materialize_and_publish_vuln_registry(
     product_id: str,
     epoch: int,
 ) -> None:
+    from plumb.kernel.material_input_state import reconcile_material_inputs
     from plumb.kernel.validated_vulnerability_registry import (
+        REGISTRY_COLLECTION,
         REGISTRY_NAME,
+        accepted_registry_delivery_basis,
         build_validated_vulnerability_registry,
-        registry_path,
+        is_registry_snapshot_stale,
+        render_validated_vulnerability_registry_bytes,
         write_validated_vulnerability_registry,
     )
 
-    try:
-        rows = build_validated_vulnerability_registry(store, evidence, product_id=product_id)
-    except Exception:
-        return
-    receipt = write_validated_vulnerability_registry(
-        rows, sessions_root=store.sessions_root, product_id=product_id,
-    )
-    csv_file = registry_path(store.sessions_root, product_id)
-    raw_bytes = csv_file.read_bytes() if csv_file.is_file() else None
-    ref_id = None
-    if raw_bytes is not None:
-        ref_id = f'vuln-registry-{work.task_id}-{ids.mint("ev") if ids is not None else "latest"}'
-        evidence.put(work.task_id, ref_id, raw_bytes, kind='validated_vulnerability_registry')
-    active_count = sum(1 for r in rows if r.get('row_state') == 'active')
-    event_id = ids.mint('evt') if ids is not None else None
-    with store.transaction() as tx:
-        if event_id is not None:
-            tx.append_event(event_id, {
-                **receipt,
-                'task_id': work.task_id,
-                'work_order_id': work.work_order_id,
-                'simulation': True,
-            })
-        if raw_bytes is not None and ref_id is not None:
-            publish_packet(
-                tx,
-                task_id=work.task_id,
-                port_type=PortType.VALIDATED_VULN_REGISTRY,
-                producer_expert_id=work.expert_id,
-                work_order_id=work.work_order_id,
-                artifacts=[{
-                    'relative_path': REGISTRY_NAME,
-                    'artifact_ref': ref_id,
-                    'bytes': len(raw_bytes),
-                    'media_type': 'text/csv',
-                }],
-                summary_meta={
-                    'row_count': len(rows),
-                    'exists_count': active_count,
-                    'active_row_count': active_count,
-                },
-                status=PACKET_ACCEPTED,
-                epoch=epoch,
+    root_store = _root_store_for_post_commit(store)
+    task_id = getattr(work, 'task_id', '') if work is not None else ''
+    wo_id = getattr(work, 'work_order_id', '') if work is not None else ''
+    expert_id = getattr(work, 'expert_id', '') if work is not None else 'dynamic_prober'
+
+    for _attempt in range(3):
+        pre_basis = accepted_registry_delivery_basis(root_store, product_id)
+        try:
+            rows = build_validated_vulnerability_registry(root_store, evidence, product_id=product_id)
+        except Exception:
+            return
+        post_basis = accepted_registry_delivery_basis(root_store, product_id)
+        if post_basis != pre_basis:
+            continue
+
+        raw_bytes = render_validated_vulnerability_registry_bytes(rows)
+        ref_id = None
+        if task_id:
+            suffix = (
+                ids.mint('ev')
+                if ids is not None
+                else f'sha-{hashlib.sha256(raw_bytes).hexdigest()[:16]}'
             )
+            ref_id = f'vuln-registry-{task_id}-{suffix}'
+            evidence.put(task_id, ref_id, raw_bytes, kind='validated_vulnerability_registry')
+        active_count = sum(1 for r in rows if r.get('row_state') == 'active')
+
+        def _write_reg_once() -> str:
+            event_id = ids.mint('evt') if ids is not None else None
+            with root_store.transaction(label='port_publication.vuln_registry') as tx:
+                tx_basis = accepted_registry_delivery_basis(tx, product_id)
+                cur_loaded = tx._repo.load(REGISTRY_COLLECTION, product_id)
+                cur_doc = (
+                    cur_loaded[0]
+                    if (isinstance(cur_loaded, tuple) and len(cur_loaded) == 2 and isinstance(cur_loaded[0], dict))
+                    else None
+                )
+                want_port_pkt = bool(task_id and ref_id and (work is not None or has_port_bus(tx, task_id)))
+                pkt_current = (not want_port_pkt) or _active_registry_packet_matches_basis(tx, task_id, tx_basis)
+                if tx_basis != pre_basis or is_registry_snapshot_stale(rows, pre_basis, cur_doc):
+                    if (
+                        cur_doc is not None
+                        and isinstance(cur_doc.get('rows'), list)
+                        and cur_doc.get('source_basis') == tx_basis
+                        and not cur_doc.get('publication_scheduled')
+                        and pkt_current
+                    ):
+                        return 'already_current'
+                    return 'retry_stale'
+
+                reg_current = (
+                    cur_doc is not None
+                    and isinstance(cur_doc.get('rows'), list)
+                    and cur_doc.get('source_basis') == tx_basis
+                    and cur_doc.get('rows') == rows
+                    and not cur_doc.get('publication_scheduled')
+                )
+                if not reg_current:
+                    receipt = write_validated_vulnerability_registry(
+                        rows,
+                        sessions_root=tx.sessions_root,
+                        product_id=product_id,
+                        store=tx,
+                        source_basis=tx_basis,
+                    )
+                    if event_id is not None and task_id:
+                        tx.append_event(event_id, {
+                            **receipt,
+                            'task_id': task_id,
+                            'work_order_id': wo_id,
+                            'simulation': True,
+                        })
+                else:
+                    # Still guarantee post-commit disk self-heal if the CSV file was missing.
+                    write_validated_vulnerability_registry(
+                        rows,
+                        sessions_root=tx.sessions_root,
+                        product_id=product_id,
+                        store=None,
+                        source_basis=tx_basis,
+                    )
+
+                if want_port_pkt and not pkt_current:
+                    publish_packet(
+                        tx,
+                        task_id=task_id,
+                        port_type=PortType.VALIDATED_VULN_REGISTRY,
+                        producer_expert_id=expert_id or 'dynamic_prober',
+                        work_order_id=wo_id,
+                        artifacts=[{
+                            'relative_path': REGISTRY_NAME,
+                            'artifact_ref': ref_id,
+                            'bytes': len(raw_bytes),
+                            'media_type': 'text/csv',
+                        }],
+                        summary_meta={
+                            'row_count': len(rows),
+                            'exists_count': active_count,
+                            'active_row_count': active_count,
+                            'source_basis': tx_basis,
+                        },
+                        status=PACKET_ACCEPTED,
+                        epoch=epoch,
+                    )
+                    if ids is not None:
+                        reconcile_material_inputs(
+                            tx,
+                            evidence,
+                            ids,
+                            task_id,
+                            reason='Validated vulnerability registry materialized.',
+                        )
+                return 'committed'
+
+        outcome = run_settlement_write(_write_reg_once)
+        if outcome != 'retry_stale':
+            return
+
+
+def reconcile_deferred_port_publications(
+    store,
+    evidence,
+    ids=None,
+    *,
+    task_id: str = '',
+    product_id: str = '',
+) -> None:
+    """Out-of-transaction $O(1)$-fast-path self-heal for deferred registry and 0-day exports."""
+    from pathlib import Path
+    from plumb.persistence.write_gate import is_transient_storage_busy
+
+    if store is None or evidence is None or _active_tx_repo(store) is not None:
+        return
+    repo = getattr(store, '_repo', None)
+    if repo is None or not callable(getattr(repo, 'load', None)):
+        return
+
+    from plumb.kernel.ids import IdSequencer
+    from plumb.kernel.material_input_state import MATERIAL_WAITS, reconcile_material_inputs
+    from plumb.kernel.records import WorkOrder
+    from plumb.kernel.validated_vulnerability_registry import (
+        REGISTRY_COLLECTION,
+        accepted_registry_delivery_basis,
+        registry_path,
+    )
+
+    owned_ids = None
+    eff_ids = ids
+    if eff_ids is None:
+        repo_path = getattr(repo, 'path', None)
+        if repo_path is not None:
+            ids_path = Path(repo_path).with_suffix('.ids.sqlite')
+            if ids_path.is_file():
+                try:
+                    owned_ids = IdSequencer(path=ids_path)
+                    eff_ids = owned_ids
+                except Exception:
+                    owned_ids = None
+
+    try:
+        resolved_pid = product_id
+        if not resolved_pid and task_id:
+            loaded_task = store.load_task(task_id)
+            if loaded_task is not None:
+                resolved_pid = loaded_task.record.product_id
+
+        if resolved_pid:
+            reg_loaded = repo.load(REGISTRY_COLLECTION, resolved_pid)
+            reg_doc = (
+                reg_loaded[0]
+                if (isinstance(reg_loaded, tuple) and len(reg_loaded) == 2 and isinstance(reg_loaded[0], dict))
+                else None
+            )
+            expected_basis = accepted_registry_delivery_basis(store, resolved_pid)
+            scheduled = bool(reg_doc and reg_doc.get('publication_scheduled'))
+            has_source = scheduled or bool(expected_basis) or (reg_doc is not None and isinstance(reg_doc.get('rows'), list))
+            if has_source:
+                eff_tid = task_id or str((reg_doc or {}).get('last_scheduled_task_id') or '')
+                eff_wo_id = str((reg_doc or {}).get('last_scheduled_work_order_id') or '')
+                eff_epoch = int((reg_doc or {}).get('last_scheduled_epoch') or (current_dag_epoch(store, eff_tid) if eff_tid else 1))
+                reg_ok = (
+                    reg_doc is not None
+                    and isinstance(reg_doc.get('rows'), list)
+                    and not scheduled
+                    and reg_doc.get('source_basis') == expected_basis
+                )
+                sessions_root = getattr(store, 'sessions_root', None)
+                disk_ok = bool(sessions_root and registry_path(sessions_root, resolved_pid).is_file())
+                pkt_ok = (not eff_tid) or (not has_port_bus(store, eff_tid)) or _active_registry_packet_matches_basis(store, eff_tid, expected_basis)
+                if not (reg_ok and disk_ok and pkt_ok):
+                    work_obj = None
+                    if eff_wo_id:
+                        stored_wo = store.load_work_order(eff_wo_id)
+                        if stored_wo is not None:
+                            work_obj = stored_wo.record
+                    if work_obj is None and eff_tid and (scheduled or has_port_bus(store, eff_tid)):
+                        work_obj = WorkOrder(eff_wo_id or 'wo-registry-heal', eff_tid, 'registry self-heal', (), 'dynamic_prober')
+                    try:
+                        _materialize_and_publish_vuln_registry(
+                            store, evidence, eff_ids, work_obj, product_id=resolved_pid, epoch=eff_epoch,
+                        )
+                    except Exception as err:
+                        if not is_transient_storage_busy(err):
+                            raise
+                elif eff_tid and eff_ids is not None and any(
+                    w.record.status in ('blocked', 'waiting')
+                    and w.record.waiting_for in MATERIAL_WAITS
+                    and not w.record.attempts
+                    for w in store.list_work_orders(eff_tid)
+                ):
+                    try:
+                        def _wake_materials():
+                            with store.transaction(label='port_publication.wake_materials') as tx:
+                                reconcile_material_inputs(
+                                    tx, evidence, eff_ids, eff_tid,
+                                    reason='Validated vulnerability registry reconciled.',
+                                )
+                        run_settlement_write(_wake_materials)
+                    except Exception as err:
+                        if not is_transient_storage_busy(err):
+                            raise
+
+        if task_id and eff_ids is not None:
+            from plumb.kernel.publication_status import (
+                PUBLICATION_EVENTS,
+                has_publication_sources,
+                latest_publication_result,
+                publication_source_basis,
+            )
+            from plumb.kernel.zero_day_exporter import read_zero_day_outputs
+
+            basis = publication_source_basis(store, task_id)
+            has_disk_0day = read_zero_day_outputs(store, task_id).get('finding_count', 0) > 0
+            if has_publication_sources(basis) or has_disk_0day:
+                pub_events = store.list_events(task_id, kinds=PUBLICATION_EVENTS)
+                latest = latest_publication_result(pub_events, basis)
+                if latest is None or latest.get('publication_status') == 'outdated':
+                    try:
+                        export_and_record_zero_days(store, evidence, eff_ids, task_id)
+                    except Exception as err:
+                        if not is_transient_storage_busy(err):
+                            raise
+    finally:
+        if owned_ids is not None:
+            owned_ids.close()
 
 
 def _csv_rows(raw: bytes) -> list[dict[str, str]]:

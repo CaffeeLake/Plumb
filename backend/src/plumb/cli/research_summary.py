@@ -96,9 +96,11 @@ def _question(agents, state):
 
 
 def _attention(controller, agents, state):
+    from plumb.contracts.card_copy import translate_system_text
+
     cleanup = state.get('cleanup_pending')
     if cleanup and cleanup.get('blocked'):
-        return tr('清理未确认：', 'Cleanup unconfirmed: ') + cleanup['reason']
+        return tr('清理未确认：', 'Cleanup unconfirmed: ') + translate_system_text(cleanup['reason'])
     status = state.get('status')
     controls_zh = {
         'pausing': '正在暂停：等待执行退出和清理确认；讨论不会恢复研究',
@@ -120,7 +122,9 @@ def _attention(controller, agents, state):
     if status == 'running' and state.get('approval') in ('pending_approval', 'rejected', 'stopped'):
         return tr('执行尚未获准；输入与讨论不等于批准研究', 'Execution not yet approved; discussion does not authorize runs')
     if status in ('blocked', 'failed'):
-        return tr('当前阻塞：', 'Blocked: ') + (state.get('stop_reason') or tr('执行未完成，原因见 /report', 'Incomplete; see /report'))
+        raw_stop = state.get('stop_reason')
+        stop_msg = translate_system_text(raw_stop) if raw_stop else tr('执行未完成，原因见 /report', 'Incomplete; see /report')
+        return tr('当前阻塞：', 'Blocked: ') + stop_msg
     if status == 'completed':
         return tr(
             '研究已结束；目标独立验收与未决项见 /report，工单完成不代替目标验收',

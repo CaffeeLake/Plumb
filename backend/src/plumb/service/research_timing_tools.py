@@ -96,21 +96,31 @@ def _call(kernel, session, actions, assessed, name, args, call_id):
         raise ValueError('Timing assessment can only use this Lead turn\'s observed action set.')
     identifier = f'research-timing-{session.session_id}-{call_id}'
     body = {'name': name, 'arguments': args, 'session_id': session.session_id, 'task_id': session.task_id}
-    with kernel._store.transaction() as store:
+    from plumb.persistence.write_gate import RepositoryBusy, run_tool_db_transaction, tool_busy_response
+
+    def _apply_timing(store):
         prior = store._repo.load('research_timing_calls', identifier)
         if prior:
             if prior[0]['intent'] != body:
                 raise ValueError('A research timing call ID cannot change its content.')
-            return prior[0]['result']
+            return prior[0]['result'], False
         _active(store, session, kernel._clock.now())
         if name == READ:
-            result = {'action': action, 'observations': [json.loads(kernel._evidence.read_bytes(
+            res = {'action': action, 'observations': [json.loads(kernel._evidence.read_bytes(
                 session.task_id, ref)) for ref in action['evidence_refs']]}
         else:
-            result = _assess(store, kernel._ids, session, action, args)
+            res = _assess(store, kernel._ids, session, action, args)
         store._repo.save('research_timing_calls', identifier, {'task_id': session.task_id,
-            'intent': body, 'result': result}, 0)
-    if name == ASSESS:
+            'intent': body, 'result': res}, 0)
+        return res, True
+
+    try:
+        result, newly_saved = run_tool_db_transaction(
+            kernel._store, _apply_timing, label=f'tool.{name}',
+        )
+    except RepositoryBusy as error:
+        return tool_busy_response(str(error))
+    if name == ASSESS and newly_saved:
         assessed.add(action['id'])
     return result
 

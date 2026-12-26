@@ -876,7 +876,11 @@ def finish_format(store, session, *, content_problem=None):
 
 
 def rearm_format_after_cleanup(store, session, *, cleanup_confirmed, diagnostics=None, evidence=None):
+    from plumb.kernel.attempt_execution import _has_uncleaned_session_external_ops
+
     if not session.repair_of_session_id or cleanup_confirmed is not True:
+        return
+    if _has_uncleaned_session_external_ops(store, session.task_id, session.session_id):
         return
     loaded = store._repo.load(FORMATS, session.logical_delivery_id)
     if not loaded:

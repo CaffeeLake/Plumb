@@ -23,6 +23,7 @@ CARD_KINDS = frozenset({
     'authorization',
     'proposal',
     'external_input',
+    'task_recovery',
     'reply_failure',
     'reply_resume',
     'clarification',
@@ -56,6 +57,7 @@ class UpdateCursor:
     task_id: str | None = None
     dialogue_cursors: tuple[tuple[str, int], ...] = ()
     research_cursors: tuple[tuple[str, int], ...] = ()
+    card_expiry_at: float | None = None
 
     def __post_init__(self):
         if type(self.repo_version) is not int or self.repo_version < 0:
@@ -64,6 +66,8 @@ class UpdateCursor:
             raise ValueError('UpdateCursor.conversation_id must be nonempty text.')
         object.__setattr__(self, 'dialogue_cursors', normalize_cursors(self.dialogue_cursors))
         object.__setattr__(self, 'research_cursors', normalize_cursors(self.research_cursors))
+        if self.card_expiry_at is not None:
+            object.__setattr__(self, 'card_expiry_at', float(self.card_expiry_at))
 
     def dialogue_map(self) -> dict[str, int]:
         return cursors_dict(self.dialogue_cursors)
@@ -116,6 +120,7 @@ class UiDeltaBatch:
     cursor: UpdateCursor
     conversation_changed: bool = False
     task_changed: bool = False
+    cards_changed: bool = False
     dialogue_frames: tuple[dict, ...] = ()
     research_frames: tuple[dict, ...] = ()
     wake_reason: str = 'poll'
@@ -125,6 +130,7 @@ class UiDeltaBatch:
         return (
             self.conversation_changed
             or self.task_changed
+            or self.cards_changed
             or bool(self.dialogue_frames)
             or bool(self.research_frames)
         )

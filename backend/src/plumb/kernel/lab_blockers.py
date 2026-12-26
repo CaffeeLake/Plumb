@@ -8,9 +8,9 @@ def node_cleanup_blockers(store, node):
     return [{name: row[name] for name in fields if name in row}
             for _, row, _ in store._repo.list_collection('lab_operations', cleanup_confirmed=False)
             if (row.get('resource') == [node['host'], node['port']]
-                or row['node_id'] == node['node_id'])
-            and not row['cleanup_confirmed']
-            and row['operation'] not in ('inspect', 'read', 'material')]
+                or row.get('node_id') == node['node_id'])
+            and row.get('cleanup_confirmed') is not True
+            and row.get('operation') not in ('inspect', 'read', 'material')]
 
 
 def task_cleanup_blockers(store, task_id):

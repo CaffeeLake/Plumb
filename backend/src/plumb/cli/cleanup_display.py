@@ -16,10 +16,15 @@ def display_work_status(status, task_status):
 
 
 def cleanup_text(state):
+    from plumb.contracts.card_copy import translate_system_text
+
     cleanup = state.get('cleanup_pending')
     if not cleanup:
         return ''
-    lines = [cleanup['reason'], cleanup['ownership_note']]
+    lines = [
+        translate_system_text(cleanup['reason']),
+        translate_system_text(cleanup['ownership_note']),
+    ]
     for operation in cleanup['operations']:
         owner = ' · ' + operation['node_id'] if operation.get('node_id') else ''
         task_zh = f'所属任务：{operation["task_id"]}；' if operation.get('task_id') else ''
@@ -35,5 +40,5 @@ def cleanup_text(state):
             '清理待确认的会话：' + '、'.join(cleanup['session_ids']) + '。',
             'Sessions awaiting cleanup confirmation: ' + ', '.join(cleanup['session_ids']) + '.',
         ))
-    lines.append(cleanup['recovery'])
+    lines.append(translate_system_text(cleanup['recovery']))
     return '\n'.join(lines)

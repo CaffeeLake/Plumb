@@ -14,9 +14,29 @@ def pending_messages(store, task_id, agent_id=None):
 
 def deliver_messages(store, message_ids, session_id):
     """Call after dispatching the input, never merely after saving a message."""
-    with store.transaction() as transaction:
-        for identifier in message_ids:
-            body, revision = transaction._repo.load(MESSAGES, identifier)
+    ids = tuple(dict.fromkeys(mid for mid in (message_ids or ()) if mid))
+    if not ids:
+        return
+    repo = getattr(store, '_repo', None)
+    in_tx = callable(getattr(repo, '_active_transaction', None)) and repo._active_transaction() is not None
+    if not in_tx and callable(getattr(repo, 'load', None)):
+        needs_write = False
+        for identifier in ids:
+            loaded = repo.load(MESSAGES, identifier)
+            if not (isinstance(loaded, tuple) and len(loaded) == 2 and isinstance(loaded[0], dict)):
+                needs_write = True
+                break
+            if loaded[0].get('status') == 'queued':
+                needs_write = True
+                break
+        if not needs_write:
+            return
+    with store.transaction(label='messages.deliver') as transaction:
+        for identifier in ids:
+            loaded = transaction._repo.load(MESSAGES, identifier)
+            if loaded is None:
+                continue
+            body, revision = loaded
             if body['status'] == 'queued':
                 transaction._repo.save(MESSAGES, identifier, {
                     **body, 'status': 'delivered', 'session_id': session_id,

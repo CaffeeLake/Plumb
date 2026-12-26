@@ -825,7 +825,7 @@ class Phase1ComprehensiveUxAndI18nRemediationTest(unittest.TestCase):
                 'work_orders': [{'work_order_id': f'wo-{i}', 'status': 'running', 'goal': f'check {i}'}],
             }
             for i, eid in enumerate(
-                ('vuln_sqli', 'vuln_xss', 'vuln_ssrf', 'vuln_idor', 'vuln_csrf', 'vuln_xxe'),
+                ('vuln_sqli', 'vuln_xss', 'vuln_ssrf', 'vuln_idor', 'vuln_cmdi', 'vuln_xxe'),
                 start=1,
             )
         ]

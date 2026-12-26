@@ -160,6 +160,22 @@ def _settlement_cleanup(store, task_id, *, execution=None, constrained=None, evi
     }
 
 
+_PROTECTIVE_TRANSIENT_FAILURE_KINDS = frozenset({
+    'repository_busy',
+    'provider_quota_exhausted',
+    'provider_rate_limit',
+})
+
+
+def _is_protective_clean_failure(row: dict) -> bool:
+    return (
+        isinstance(row, dict)
+        and row.get('retry_state') != 'cleanup_pending'
+        and (row.get('cleanup_confirmed') is True or bool(row.get('recovery_cleanup_confirmed')))
+        and row.get('error_kind') in _PROTECTIVE_TRANSIENT_FAILURE_KINDS
+    )
+
+
 def _terminal_classification(task_status: str, *, goal_verified: bool, exhaustion_proven,
                              planning: dict | None, blockers: list[dict],
                              execution_failures: list[dict],
@@ -170,7 +186,9 @@ def _terminal_classification(task_status: str, *, goal_verified: bool, exhaustio
         return 'completed_unverified'
     if task_status in (statuses.PAUSED, statuses.PAUSING):
         if cleanup_blocked or any(
-            f.get('retry_state') not in ('resolved', 'superseded') for f in execution_failures
+            f.get('retry_state') not in ('resolved', 'superseded')
+            and not _is_protective_clean_failure(f)
+            for f in execution_failures
         ):
             return 'cleanup_blocked'
         return 'paused'
@@ -378,6 +396,15 @@ def build_task_observability(
             'spine_stage': _spine_stage(accepted_port_set, environment, research_orders),
             'research_work_counts': dict(Counter(w.status for w in research_orders)),
             'reporting_work_counts': dict(Counter(w.status for w in reporting_orders)),
+            'pending_work_orders': sum(
+                1 for w in all_orders
+                if w.status in (statuses.PENDING, statuses.PAUSED) and not w.waiting_for
+            ),
+            'waiting_work_orders': sum(
+                1 for w in all_orders
+                if w.status == statuses.WAITING
+                or (w.status in (statuses.PENDING, statuses.PAUSED) and bool(w.waiting_for))
+            ),
             'executed_research_work_orders': len(executed_non_env),
             'waiting_unexecuted_work_orders': waiting_unexecuted,
             'abnormal_cancelled_work_orders': abnormal_cancelled_orders,
@@ -530,7 +557,9 @@ def build_task_observability(
     )
     unresolved_exec_failures = [
         f for f in exec_failures
-        if isinstance(f, dict) and f.get('retry_state') not in ('resolved', 'superseded')
+        if isinstance(f, dict)
+        and f.get('retry_state') not in ('resolved', 'superseded')
+        and not _is_protective_clean_failure(f)
     ]
     if cleanup_blocked:
         warnings.append({

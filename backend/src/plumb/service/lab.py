@@ -457,7 +457,7 @@ class LabService:
     def pending(self, task_id, session_id=None):
         return [row for _key, row, _revision in self.store._repo.list_collection(
                     OPERATIONS, task_id=task_id, cleanup_confirmed=False)
-                if row['task_id'] == task_id and not row['cleanup_confirmed']
+                if row.get('task_id') == task_id and row.get('cleanup_confirmed') is not True
                 and (session_id is None or row.get('session_id') == session_id)]
 
     def recover(self, task_id, session_id=None):

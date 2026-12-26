@@ -167,6 +167,7 @@ class ChatUICore:
         cl_status = ((state.get('settlement') or {}).get('cleanup') or {}).get('status')
         unconfirmed_abort = bool(
             getattr(self.controller, 'cleanup_unconfirmed', False)
+            or getattr(self.controller, 'force_detached_exit', False)
             or getattr(getattr(self.controller, 'dialogue', None), 'cleanup_unconfirmed', False)
             or cl_status == 'unconfirmed'
         )
@@ -232,6 +233,9 @@ class ChatUICore:
             bool(getattr(ctrl, 'working', False)),
             bool(getattr(dlg, 'working', False)),
             bool(getattr(ctrl, 'exiting', False)),
+            bool(getattr(ctrl, '_settlement_reconcile_needed', False)),
+            bool(getattr(ctrl, 'run_settlement_pending', False)),
+            bool(getattr(ctrl, '_pending_run_finish', None) is not None),
             getattr(dlg, 'reply_state_text', ''),
             bool(getattr(ctrl, 'needs_onboarding', False)),
         )
@@ -460,7 +464,10 @@ class ChatUICore:
         resolved = self._projected_entries() if entries is None else entries
         self._prime_historical_milestones()
         chips = self.milestones.update(self.controller.state, self.controller.agents, now=time.time())
-        max_live = max(3, min(18, (rows * 60) // 100))
+        deck_h = self.card_deck_height(cols)
+        hud_h = self.hud_height(rows)
+        avail_live = max(3, rows - deck_h - hud_h - 4)
+        max_live = max(3, min(18, (rows * 60) // 100, avail_live))
         with bind_prerendered_markdown(prerendered):
             new_commits, live_tail = self.committer.collect(
                 resolved,
@@ -585,143 +592,14 @@ class ChatUICore:
         return 'noop'
 
     def execute_card_action(self, action_key: str) -> str:
-        """Execute an explicit action on the visible card; strictly refuses blind overlay actions."""
-        if self.deck.active_surface != 'card':
-            return 'blocked_by_overlay'
-        card = self.deck.current_card
-        if card is None:
-            return 'no_card'
-        action = next((a for a in card.actions if a.key == action_key), None)
-        if action is None:
-            return 'ignored'
-        aid = action.action_id
-        meta = card.metadata
-        if aid == 'authorize_confirm':
-            configured = self._configured_roots_for_form()
-            roots = (str(Path.cwd()),) if configured is None else configured
-            self.controller.save_configuration_roots(shlex.join(roots), action_metadata=meta)
-            self.deck.blur()
-            return 'authorized'
-        if aid == 'authorize_edit':
-            self.deck.open_config_form(self._configured_roots_for_form(), action_metadata=meta)
-            return 'editing_auth'
-        if aid == 'authorize_cancel':
-            cancel_fn = getattr(self.controller, 'cancel_authorization', None)
-            if callable(cancel_fn):
-                cancel_fn()
-            else:
-                self.controller.authorization_action = None
-            self.deck.blur()
-            return 'cancelled'
-        if aid == 'external_input_fill':
-            self.deck.open_external_input_form(card)
-            return 'filling_external_input'
-        if aid == 'proposal_apply':
-            self.controller.apply_action(
-                meta.get('action', 'start'),
-                text=meta.get('text', ''),
-                criteria=tuple(meta.get('criteria', ())),
-                message_id=meta.get('message_id'),
-                proposal_turn_id=meta.get('proposal_turn_id'),
-            )
-            self.deck.blur()
-            return 'proposal_applied'
-        if aid == 'retry_message':
-            self.controller.retry_pending_message(meta['message_id'])
-            self.deck.blur()
-            return 'retried'
-        if aid == 'resume_pending_reply':
-            self.controller.resume_pending_reply()
-            self.deck.blur()
-            return 'reply_resumed'
-        if aid == 'dismiss_message':
-            self.controller.dismiss_pending_message(meta['message_id'])
-            self.deck.blur()
-            return 'dismissed'
-        return 'noop'
+        from plumb.cli.ui_deck_actions import execute_card_action
+
+        return execute_card_action(self, action_key)
 
     def submit_inline_form(self, text: str) -> str:
-        form = self.deck.form
-        if form is None:
-            return 'no_form'
-        validation_err = validate_inline_form(form, text)
-        if validation_err:
-            form.error = validation_err
-            return 'validation_error'
-        value = text.strip()
-        try:
-            if form.kind == 'authorize_path':
-                self.controller.save_configuration_roots(value, action_metadata=form.metadata)
-            elif form.kind == 'external_input':
-                meta = form.metadata or {}
-                self.controller.fulfill_external_input(meta['work_order_id'], meta['request_id'], value)
-            elif form.kind == 'goal_input':
-                self.controller.goal(value)
-            elif form.kind == 'onboard_model':
-                ep = self.controller.save_onboard_model(value)
-                summary = (
-                    f"{ep['base_url']} ({ep['model']} · {ep['protocol']})"
-                    if isinstance(ep, dict) and ep.get('base_url')
-                    else value
-                )
-                fingerprint = (
-                    ep.get('fingerprint')
-                    if isinstance(ep, dict) and ep.get('fingerprint') is not None
-                    else (
-                        (
-                            ep.get('base_url', ''),
-                            ep.get('model', ''),
-                            ep.get('protocol', ''),
-                            ep.get('auth_mode', ''),
-                        )
-                        if isinstance(ep, dict)
-                        else (value,)
-                    )
-                )
-                self.deck.open_onboard_check_form(summary, fingerprint=fingerprint, endpoint_spec=ep)
-                return 'next_step'
-            elif form.kind == 'onboard_check':
-                configured = self._configured_roots_for_form()
-                default_roots = shlex.join(configured) if configured else ''
-                if value.lower() in ('s', 'skip'):
-                    self.deck.open_onboard_scope_form(default_roots, verification_state='unverified')
-                    return 'next_step'
-                meta = form.metadata or {}
-                if meta.get('probed') and meta.get('ok'):
-                    self.deck.open_onboard_scope_form(default_roots, verification_state='verified')
-                    return 'next_step'
-                probe_fn = getattr(self.controller, 'probe_onboard_connectivity', None)
-                if callable(probe_fn):
-                    res = probe_fn()
-                    ok = bool(res.get('ok'))
-                    form.metadata = {
-                        **meta,
-                        'probed': True,
-                        'ok': ok,
-                        'verification_state': 'verified' if ok else 'failed',
-                    }
-                    if ok:
-                        form.error = ''
-                        form.status_line = str(res.get('message') or '')
-                        self.deck.open_onboard_scope_form(default_roots, verification_state='verified')
-                        return 'next_step'
-                    form.status_line = ''
-                    form.error = str(res.get('message') or tr('端点推理实测未通过', 'Model streaming probe failed'))
-                    return 'error'
-                self.deck.open_onboard_scope_form(default_roots, verification_state='unverified')
-                return 'next_step'
-            elif form.kind == 'onboard_scope':
-                vstate = str((form.metadata or {}).get('verification_state') or 'unverified')
-                if supports_kwarg(self.controller.save_onboard_scope, 'verification_state'):
-                    self.controller.save_onboard_scope(value, verification_state=vstate)
-                else:
-                    self.controller.save_onboard_scope(value)
-        except Exception as error:
-            form.error = str(error)
-            return 'error'
-        self.deck.form = None
-        self.deck.focused = False
-        return 'submitted'
+        from plumb.cli.ui_deck_actions import submit_inline_form
+
+        return submit_inline_form(self, text)
 
     def submit_resume_selection(self) -> str:
         cid = self.deck.selected_resume_id()

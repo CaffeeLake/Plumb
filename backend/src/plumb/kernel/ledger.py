@@ -88,5 +88,5 @@ class BudgetLedger:
 
 def _legacy_spend(body, budget, key):
     cap = getattr(budget, key) if budget is not None else None
-    balance = body[key]
+    balance = body.get(key) if isinstance(body, dict) else None
     return max(0, cap - balance) if cap is not None and balance is not None else None

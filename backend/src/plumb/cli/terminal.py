@@ -183,7 +183,10 @@ def terminal_main(argv, *, service_factory, out, input_stream):
             print(tr('\n终端调用已中断。', '\nTerminal invocation interrupted.'), file=out, flush=True)
             return 130
         except Exception as error:  # The terminal boundary keeps failures visible without a traceback.
-            print(tr(f'错误：{error}', f'Error: {error}'), file=out, flush=True)
+            from plumb.contracts.card_copy import translate_system_text
+
+            clean_err = translate_system_text(str(error))
+            print(tr(f'错误：{clean_err}', f'Error: {clean_err}'), file=out, flush=True)
             return 1
     finally:
         restore_lang_state(prev_lang_state)
@@ -495,7 +498,10 @@ class Terminal:
             # The renderer has returned; preserve later notices for the safe exit output.
             controller.diagnostics = None
             if not getattr(controller, 'force_detached_exit', False):
-                controller.exit(source=exit_source, error_type=error_type)
+                try:
+                    controller.exit(source=exit_source, error_type=error_type)
+                except Exception:
+                    controller.detach_local_exit()
                 exit_deadline = time.monotonic() + 30.0
                 while not controller.ready_to_exit:
                     if time.monotonic() >= exit_deadline:

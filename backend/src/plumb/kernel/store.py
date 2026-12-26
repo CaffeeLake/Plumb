@@ -40,6 +40,21 @@ _CHECKER_MEM_LOCK = threading.Lock()
 _STORE_READ_SCOPE = threading.local()
 
 
+def active_tx_repo(store):
+    """Return the active transaction repository supporting ``register_post_commit``, or ``None``."""
+    repo = getattr(store, '_repo', None) if store is not None else None
+    if repo is None:
+        return None
+    if hasattr(repo, 'register_post_commit'):
+        return repo
+    active_fn = getattr(repo, '_active_transaction', None)
+    if callable(active_fn):
+        active = active_fn()
+        if active is not None and hasattr(active, 'register_post_commit'):
+            return active
+    return None
+
+
 def _checker_cache_get(blob_id: str) -> str | None:
     with _CHECKER_MEM_LOCK:
         src = _CHECKER_MEM_CACHE.get(blob_id)
@@ -212,9 +227,16 @@ class KernelStore:
         return self._repo.path.with_suffix('.sessions')
 
     @contextmanager
-    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS):
+    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS, label: str = ''):
         """Keep task state, gate outcomes and append records within one commit boundary."""
-        with self._repo.transaction(cancelled=cancelled, timeout_s=timeout_s) as repository:
+        tx_fn = self._repo.transaction
+        try:
+            ctx = tx_fn(cancelled=cancelled, timeout_s=timeout_s, label=label) if label else tx_fn(
+                cancelled=cancelled, timeout_s=timeout_s,
+            )
+        except TypeError:
+            ctx = tx_fn(cancelled=cancelled, timeout_s=timeout_s)
+        with ctx as repository:
             yield KernelStore(repository)
 
     # ---- tasks -------------------------------------------------------------
@@ -548,6 +570,30 @@ class KernelStore:
             cache['events'][cache_key] = deepcopy(resolved)
         return resolved
 
+    def find_latest_event(self, task_id: str, *, kinds, session_id: str | None = None,
+                          predicate=None) -> dict | None:
+        """Return newest matching event without decoding historical overflow pages."""
+        kinds_tuple = tuple(kinds)
+        cache = _active_read_cache(self._repo, task_id)
+        cache_key = (kinds_tuple, None, False, False)
+        if cache is not None and cache_key in cache['events']:
+            for row in reversed(cache['events'][cache_key]):
+                if session_id is not None and row.get('session_id') != session_id:
+                    continue
+                if predicate is None or predicate(row):
+                    return deepcopy(row)
+            return None
+        finder = getattr(self._repo, 'find_latest_causal', None)
+        if callable(finder):
+            kwargs = {'session_id': session_id} if session_id is not None else {}
+            return finder(collections.EVENTS, task_id=task_id, kinds=kinds_tuple, predicate=predicate, **kwargs)
+        return next(
+            (row for row in reversed(self.list_events(task_id, kinds=kinds_tuple))
+             if (session_id is None or row.get('session_id') == session_id)
+             and (predicate is None or predicate(row))),
+            None,
+        )
+
     # ---- budgets (one ledger row per task, CAS-updated as it draws down) ----
     def save_budget(self, task_id: str, ledger_dict: dict, expected_revision: int) -> int:
         return self._repo.save(collections.BUDGETS, task_id, ledger_dict, expected_revision)
@@ -578,6 +624,34 @@ def list_task_events(
     if has_attempt:
         kwargs['has_attempt'] = True
     return store.list_events(task_id, **kwargs)
+
+
+def find_latest_task_event(store, task_id: str, *, kinds, session_id: str | None = None,
+                           predicate=None) -> dict | None:
+    """Lookup newest matching task event via header-only index scan when available."""
+    from plumb.contracts.callable_compat import supports_kwarg
+
+    if store is None:
+        return None
+    finder = getattr(store, 'find_latest_event', None)
+    if callable(finder):
+        if session_id is not None and supports_kwarg(finder, 'session_id'):
+            return finder(task_id, kinds=kinds, session_id=session_id, predicate=predicate)
+        eff_pred = (
+            predicate
+            if session_id is None
+            else (
+                lambda row: row.get('session_id') == session_id
+                and (predicate is None or predicate(row))
+            )
+        )
+        return finder(task_id, kinds=kinds, predicate=eff_pred)
+    return next(
+        (row for row in reversed(list_task_events(store, task_id, kinds=kinds))
+         if (session_id is None or row.get('session_id') == session_id)
+         and (predicate is None or predicate(row))),
+        None,
+    )
 
 
 def _sequence_key(record_id: str) -> tuple[str, int]:

@@ -126,21 +126,7 @@ def staged_delivery_inventory(store, session):
 
 
 def normalize_submit_args(args, *, evidence=None, task_id=None):
-    """Normalize only lossless provider argument drift.
-
-    Authors remain responsible for citing real current-session observations. Some
-    provider retries drop this field after a long artifact sequence. The only
-    lossless recovery is an empty citation; the host never infers or fabricates
-    a source session, lab receipt or observation.
-
-    Some providers append read-only location metadata as top-level
-    ``absolute_path``/``workspace`` fields. They do not identify the artifact,
-    control reception, or participate in evidence validation, so dropping them
-    is lossless. All other unknown keys continue to fail schema validation.
-
-    Tokenizer-inserted whitespace inside safe evidence IDs is collapsed losslessly
-    (verified against ``evidence`` when supplied); nonexistent IDs are never invented.
-    """
+    """Normalize only lossless provider argument drift without fabricating citations."""
     if not isinstance(args, dict):
         return args
     args = {key: value for key, value in args.items() if key not in ('absolute_path', 'workspace')}
@@ -203,9 +189,13 @@ def stage_artifact(store, evidence, ids, session, args, call_id, *, resolve_sour
         raise ValueError('Artifact submission requires a call ID.')
     key = session.session_id + '/' + call_id
     source = validate_source(args['source']) if 'source' in args else None
-    with store.transaction() as transaction:
+    from plumb.persistence.write_gate import run_tool_db_transaction
+
+    def _check_prior(transaction):
         _authorize(transaction, session)
-        prior = transaction._repo.load(STAGING, key)
+        return transaction._repo.load(STAGING, key)
+
+    prior = run_tool_db_transaction(store, _check_prior, label='artifact_staging.check_prior')
     submission, content_text, data = _prepare_single_submission(
         evidence, session, args, source, prior, resolve_source)
     if prior and prior[0].get('status') == 'staged' and data is None:
@@ -284,7 +274,9 @@ def _prepare_single_submission(evidence, session, args, source, prior, resolve_s
 
 
 def _stage_intent(store, evidence, ids, session, args, source, call_id, key, submission, content_text, data):
-    with store.transaction() as transaction:
+    from plumb.persistence.write_gate import run_tool_db_transaction
+
+    def _tx(transaction):
         _authorize(transaction, session)
         work = transaction.load_work_order(session.work_order_id).record
         if diagnostic := artifact_content_diagnostic(submission['relative_path'], content_text, work.artifact_contract):
@@ -294,24 +286,28 @@ def _stage_intent(store, evidence, ids, session, args, source, call_id, key, sub
                                     field='content', expected='valid document matching the expert file contract')
         previous = transaction._repo.load(STAGING, key)
         if previous:
-            receipt, _revision = previous
-            if (_comparable_submission(receipt['submission']) != submission
-                    or receipt.get('source_request') != (args if source else None)):
+            rec, _revision = previous
+            if (_comparable_submission(rec['submission']) != submission
+                    or rec.get('source_request') != (args if source else None)):
                 raise ValueError('Artifact call ID already identifies different content.')
-        else:
-            artifact_ref = ids.mint('staged-artifact')
-            _write_intent_spool(evidence, session.task_id, artifact_ref, data)
-            receipt = {'task_id': session.task_id, 'work_order_id': session.work_order_id,
-                'session_id': session.session_id, 'logical_delivery_id': logical_identity(session),
-                'artifact_ref': artifact_ref, 'status': 'intent', 'submission': submission,
-                'call_id': call_id, 'simulation': True, 'provenance': 'derived_author_submission',
-                **({'source_request': args} if source else {})}
-            transaction._repo.save(STAGING, key, receipt, 0)
-    return receipt
+            return rec
+        artifact_ref = ids.mint('staged-artifact')
+        _write_intent_spool(evidence, session.task_id, artifact_ref, data)
+        rec = {'task_id': session.task_id, 'work_order_id': session.work_order_id,
+            'session_id': session.session_id, 'logical_delivery_id': logical_identity(session),
+            'artifact_ref': artifact_ref, 'status': 'intent', 'submission': submission,
+            'call_id': call_id, 'simulation': True, 'provenance': 'derived_author_submission',
+            **({'source_request': args} if source else {})}
+        transaction._repo.save(STAGING, key, rec, 0)
+        return rec
+
+    return run_tool_db_transaction(store, _tx, label='artifact_staging.intent')
 
 
 def _finish_staging(store, evidence, session, key, receipt):
-    with store.transaction() as transaction:
+    from plumb.persistence.write_gate import run_tool_db_transaction
+
+    def _tx(transaction):
         current, revision = transaction._repo.load(STAGING, key)
         if current['status'] == 'intent':
             transaction._repo.save(STAGING, key, {**current, 'status': 'staged'}, revision)
@@ -320,7 +316,9 @@ def _finish_staging(store, evidence, session, key, receipt):
                 'work_order_id': session.work_order_id, 'logical_delivery_id': logical_identity(session),
                 'artifact_ref': receipt['artifact_ref'], 'provenance': 'derived_author_submission',
                 'simulation': True})
-        blocked = execution_block_reason(transaction, session.task_id)
+        return execution_block_reason(transaction, session.task_id)
+
+    blocked = run_tool_db_transaction(store, _tx, label='artifact_staging.finish')
     _intent_spool_path(evidence, session.task_id, receipt['artifact_ref']).unlink(missing_ok=True)
     return blocked
 
@@ -345,9 +343,13 @@ def stage_artifact_batch(store, evidence, ids, session, args, call_id, prepared)
     if not isinstance(prepared, list) or not 1 <= len(prepared) <= MAX_ARTIFACT_BATCH_FILES:
         raise ToolArgumentError('Prepared batch files must be bounded.', field='items',
                                 expected=f'1..{MAX_ARTIFACT_BATCH_FILES} files')
-    with store.transaction() as transaction:
+    from plumb.persistence.write_gate import run_tool_db_transaction
+
+    def _check_batch_auth(transaction):
         _authorize(transaction, session)
-        work = transaction.load_work_order(session.work_order_id).record
+        return transaction.load_work_order(session.work_order_id).record
+
+    work = run_tool_db_transaction(store, _check_batch_auth, label='artifact_staging.batch_auth')
 
     receipts, artifacts, total_bytes = [], [], 0
     with tempfile.TemporaryDirectory(prefix='plumb-stage-batch-') as spool:

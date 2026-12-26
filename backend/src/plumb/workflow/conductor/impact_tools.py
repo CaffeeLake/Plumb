@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from plumb.kernel import statuses
 from plumb.kernel.research_contract import enabled
+from plumb.persistence.write_gate import RepositoryBusy, run_tool_db_transaction, tool_busy_response
 from plumb.service.tool_arguments import ToolArgumentError, validate_arguments
 from plumb.workflow.conductor.impact import (
     DECISION, IMPACT_CANDIDATE_STATUSES, contract_matches_frozen, hard_wait, impact_basis_for,
@@ -87,13 +88,21 @@ def _call(request, kernel, session_id, name, args, call_id):
     try:
         validate_arguments(tool_spec()['inputSchema'], args)
         _validate_rows(args['classifications'])
-        with kernel._store.transaction() as store:
-            receipt = _commit(store, kernel._ids, session_id, args, call_id, kernel._clock.now())
+        receipt = run_tool_db_transaction(
+            kernel._store,
+            lambda store: _commit(store, kernel._ids, session_id, args, call_id, kernel._clock.now()),
+            cancelled=getattr(request, 'is_cancelled', None),
+            label='tool.plumb_plan_impact',
+        )
         if receipt['status'] == 'committed' and (wake := kernel._lead_wakes.get(request.task_id)):
             wake.set()
         return receipt
     except ToolArgumentError:
         raise
+    except RepositoryBusy as error:
+        return tool_busy_response(str(error))
+    except InterruptedError as error:
+        return {'status': 'cancelled', 'reason': str(error), 'cleanup_confirmed': True}
     except ValueError as error:
         return {'status': 'blocked', 'reason': str(error)}
 

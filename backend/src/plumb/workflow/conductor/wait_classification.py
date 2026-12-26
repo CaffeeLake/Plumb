@@ -65,17 +65,27 @@ def attach(request, kernel, session_id):
 
 
 def _call(request, kernel, session_id, name, args, call_id):
+    from plumb.persistence.write_gate import RepositoryBusy, run_tool_db_transaction, tool_busy_response
+
     if name != TOOL_NAME:
         return request.call_tool(name, args, call_id) if request.call_tool else {
             'status': 'blocked', 'reason': 'Tool is not assigned to this planning Session.'}
     validate_arguments(tool_spec()['inputSchema'], args)
     try:
-        with kernel._store.transaction() as store:
-            receipt = commit(store, kernel._evidence, kernel._ids, session_id, args, call_id,
-                             kernel._clock.now())
+        receipt = run_tool_db_transaction(
+            kernel._store,
+            lambda store: commit(store, kernel._evidence, kernel._ids, session_id, args, call_id,
+                                 kernel._clock.now()),
+            cancelled=getattr(request, 'is_cancelled', None),
+            label='tool.plumb_request_wait_classification',
+        )
         if wake := kernel._lead_wakes.get(request.task_id):
             wake.set()
         return receipt
+    except RepositoryBusy as error:
+        return tool_busy_response(str(error))
+    except InterruptedError as error:
+        return {'status': 'cancelled', 'reason': str(error), 'cleanup_confirmed': True}
     except ValueError as error:
         return {'status': 'blocked', 'reason': str(error)}
 

@@ -312,9 +312,13 @@ def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None, require_r
     env_state = environment_for(store, task_id)
     env_not_ready = bool(
         isinstance(env_state, dict)
-        and not lead_managed(env_state)
-        and (env_state.get('status') in ('blocked', 'static_only', 'failed')
-             or env_state.get('needs_reverify'))
+        and (
+            env_state.get('needs_reverify')
+            or (
+                not lead_managed(env_state)
+                and env_state.get('status') in ('blocked', 'static_only', 'failed')
+            )
+        )
     )
     eligible_wait_ids = {
         row['work_order_id'] for row in repair_candidates(store, task_id, evidence=evidence)

@@ -18,6 +18,10 @@ _SOURCES = {
     'session_exception': ('kernel', '会话执行发生不可局部隔离异常，触发任务暂停并清理在途会话。'),
     'lead_error': ('kernel', 'Lead 编排发生异常，触发任务暂停并清理在途会话。'),
     'provider_quota_exhausted': ('kernel', '模型服务商配额已耗尽，自动暂停研究等待配额重置或切换服务商。'),
+    'repository_busy_exhausted': (
+        'kernel',
+        '本地状态数据库写锁连续繁忙超时，系统已保护性暂停研究；已提交记录完好保留，锁释放后执行 /continue 将在核对准入后从断点继续。',
+    ),
     'lab_cleanup_unconfirmed': ('kernel', '实验节点命令清理回执未确认，内核自动挂起任务并保留执行归属等待清理核对。'),
     'service': ('kernel', '调用方未提供暂停触发来源。'),
 }
@@ -71,6 +75,12 @@ def pause_details(store, task):
     if 'source' not in request:
         return {'source': 'unrecorded', 'created_at': None,
                 'reason': '历史记录未保存暂停触发来源，无法判断具体入口。'}
-    return {key: request[key] for key in ('source', 'created_at', 'reason', 'error_type',
-                                          'session_id', 'failure_id')
-            if key in request}
+    return {
+        key: request[key]
+        for key in (
+            'source', 'created_at', 'reason', 'error_type', 'session_id', 'failure_id',
+            'provider_id', 'configured_provider_id', 'env_provider_id',
+            'workspace_provider_id', 'quota_exhausted_until',
+        )
+        if key in request
+    }

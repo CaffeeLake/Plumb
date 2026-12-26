@@ -20,7 +20,7 @@ def _unconfirmed_lab_operations(store, task_id):
         rows = store._repo.list_collection('lab_operations', task_id=task_id, cleanup_confirmed=False)
     except TypeError:
         rows = store._repo.list_collection('lab_operations', task_id=task_id)
-    return [row for _, row, _ in rows if row.get('cleanup_confirmed') is False]
+    return [row for _, row, _ in rows if row.get('cleanup_confirmed') is not True]
 
 
 def cleanup_projection(store, task, failures=None, *, now=None):

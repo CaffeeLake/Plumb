@@ -5,6 +5,7 @@ from plumb.service.work_status import current_delivery, work_phase
 from plumb.kernel.dialogue_admission import active_dialogues, input_wait_reason, reserved_capacity_reason
 from plumb.kernel.provider_cooldown import capacity_limit
 from plumb.kernel.research_admission import work_admission
+from plumb.kernel.runtime_failures import PENDING_QUEUE_WAIT_KINDS
 from plumb.service.work_execution import effective_work_status, work_execution_context
 
 
@@ -55,7 +56,7 @@ def _waiting(work, delivery, capacity, admission, execution, *, input_wait=''):
     kind, reason = work.waiting_for, work.wait_reason
     if work.status == 'paused' and admission:
         kind, reason = 'paused', admission['reason']
-    if work.status == 'pending' and work.waiting_for not in ('startup_retry', 'provider_retry', 'format_repair'):
+    if work.status == 'pending' and work.waiting_for not in PENDING_QUEUE_WAIT_KINDS:
         rework = _is_rework(work, delivery)
         kind = 'rework' if rework else 'queued'
         reason = delivery['reason'] if rework else '等待调度。'

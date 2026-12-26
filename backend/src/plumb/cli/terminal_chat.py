@@ -1,5 +1,6 @@
 """Interactive conversation controls over the shared service, with one owned run at a time."""
 
+import contextlib
 import io
 import shlex
 import time
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from plumb.cli.dialogue_controller import DialogueController
 from plumb.cli.delivery_display import publication_text
+from plumb.cli.doctor_display import format_doctor_notice
 from plumb.cli.chat_commands import (
     SlashInputError,
     parse_operator_input,
@@ -41,19 +43,20 @@ from plumb.cli.terminal_render import (
 from plumb.cli.terminal_runner import _save_report
 from plumb.cli.terminal_settings import configure
 from plumb.cli.usage_display import dialogue_usage_text
+from plumb.contracts.card_copy import translate_system_text
 from plumb.cli.trace_display import trace_text
 from plumb.contracts.callable_compat import supports_kwarg, supports_positional_arg
-from plumb.kernel.store import list_task_events
+from plumb.kernel.store import list_task_events, store_read_scope
 
 
 def help_text() -> str:
     return tr(
         '随时和 Plumb 讨论方案或提出要求；后台正在排查的专家会继续运行。\n'
-        '核心命令：/new /resume /goal /inspect /report /config /continue /onboard /lang /stop /exit\n'
+        '核心命令：/new /resume /goal /inspect /report /config /continue /doctor /onboard /lang /stop /exit\n'
         '快捷键：Ctrl+T 展开/折叠专家动态 · Ctrl+O 详细检视台 · Ctrl+G 外部编辑器 · Shift+Tab 操作上方卡片\n'
         '空框按 ↑ 修改排队消息 · Esc 关闭面板或停止本次回复 · Ctrl+C 暂停研究或清理退出 · ? 快捷键提示',
         'Chat with Plumb anytime while background specialists continue running.\n'
-        'Commands: /new /resume /goal /inspect /report /config /continue /onboard /lang /stop /exit\n'
+        'Commands: /new /resume /goal /inspect /report /config /continue /doctor /onboard /lang /stop /exit\n'
         'Shortcuts: Ctrl+T specialist HUD · Ctrl+O Inspector Drawer · Ctrl+G external $EDITOR · Shift+Tab top CardDeck\n'
         'Empty ↑ edit queued msg · Esc close overlay / stop reply · Ctrl+C pause or safe cleanup exit · ? shortcut help',
     )
@@ -69,6 +72,8 @@ _SETTLED = {'paused', 'blocked', 'completed', 'cancelled', 'failed', 'budget_exh
 
 
 class ChatController:
+    RESEARCH_POLL_INTERVAL_S = 0.20
+
     def __init__(self, terminal, *, diagnostics=None):
         self.terminal = terminal
         self.diagnostics = diagnostics
@@ -76,6 +81,10 @@ class ChatController:
         self.transcript = Transcript()
         self.state, self.agents, self.cursors = {}, [], {}
         self.worker, self.done, self.run_error = None, Event(), None
+        self.run_dispatch_error: str | None = None
+        self.summary_persist_error: str | None = None
+        self.run_settlement_pending = False
+        self._oneshot_cli_mode = False
         self.publication_worker = None
         self.run_task_id, self.run_conversation_id, self.requested_run = None, None, None
         self.dialogue = DialogueController(self)
@@ -110,13 +119,40 @@ class ChatController:
         self.detach_persist_confirmed = False
         self.detach_persisted_status: str | None = None
         self.detach_persist_error: str | None = None
+        self.detach_persist_permanent: bool = False
         self._synced_repo_version = 0
         self._synced_conv_id = None
         self._cards_version = 0
+        self._cards_ui_mutation_seq = 0
+        self._cards_expiry_at: float | None = None
+        self._cards_clock_fn = time.time
         self._cached_pending_cards = ()
         self._pending_cards_cache_key = None
+        self._cards_failed_key = None
+        self._cards_fail_streak = 0
+        self._cards_retry_after = 0.0
+        self._pending_cards_retry_needed = False
+        self._dismissed_recovery_cards: set[str] = set()
+        self._inspector_open = False
+        self._agents_history_loaded = True
+        self._history_attempted_key: tuple | None = None
+        self._history_retry_after: float = 0.0
+        self._last_research_poll_at = 0.0
+        self._deferred_task_poll = False
         self._exit_cleanup_inflight = False
+        self._pending_run_finish: dict | None = None
+        self._pending_run_finish_next_at: float = 0.0
+        self._settlement_reconcile_needed: bool = False
+        self._settlement_reconcile_next_at: float = 0.0
+        self._settlement_reconcile_started_at: float = 0.0
+        self._settlement_reconcile_attempts: int = 0
+        self._settlement_reconcile_aborted_task_id: str | None = None
+        self._pending_settlement_owner: tuple | None = None
+        self.run_invocation_id: str | None = None
+        self.run_owner_gen: int = 0
         self._unhydrated_agent_sessions: dict[str, set[str]] = {}
+        self._hydration_cursors: dict[str, int] = {}
+        self._hydrate_retry_after: float = 0.0
         self._needs_onboarding_cached: bool = False
         self._onboard_prefill_cached: str = ''
         raw_ws = getattr(getattr(self.terminal, 'args', None), 'workspace', None)
@@ -257,17 +293,20 @@ class ChatController:
     @property
     def exit_code(self):
         if self.force_detached_exit and (
-            self.working
+            not self.detach_persist_confirmed
+            or self.working
             or self.dialogue.working
             or self.cleanup_unconfirmed
             or self.dialogue.cleanup_unconfirmed
-            or (self.task_id and (not self.detach_persist_confirmed or self.state.get('status') not in _SETTLED))
+            or (self.task_id and self.state.get('status') not in _SETTLED)
         ):
             return 1
         return 1 if self.cleanup_unconfirmed or self.dialogue.cleanup_unconfirmed else 0
 
     @property
     def exit_message(self):
+        from plumb.contracts.card_copy import translate_system_text
+
         ops = self._own_unconfirmed_cleanup_ops()
         op_suffix = f'（未确认操作：{", ".join(ops[:5])}）' if ops else ''
         op_suffix_en = f' (unconfirmed ops: {", ".join(ops[:5])})' if ops else ''
@@ -280,12 +319,19 @@ class ChatController:
                 cli_continue = f'{base_cli} continue {self.task_id}'
                 status_val = self.state.get('status') or 'running'
                 if not self.detach_persist_confirmed:
+                    if self.detach_persist_permanent and self.detach_persist_error:
+                        clean_err = translate_system_text(str(self.detach_persist_error))
+                        reason_zh = f'存储写入失败：{clean_err}'
+                        reason_en = f'storage write failed: {clean_err}'
+                    else:
+                        reason_zh = '写锁忙或超时'
+                        reason_en = 'write lock busy/timed out'
                     return tr(
-                        f'已按你的指令先行退出本地终端；但暂停请求未能写入持久账本（写锁忙或超时，'
+                        f'已按你的指令先行退出本地终端；但暂停请求未能写入持久账本（{reason_zh}，'
                         f'本地观测状态仍为 {status_val}{op_suffix}，cleanup_confirmed=False，未伪造已暂停或已清理状态）。\n'
                         f'稍后核对任务状态与清理回执：{cli_takeover}（或接管恢复执行：{cli_takeover} --resume / {cli_continue}；也可进入终端执行 /resume 与 /continue）',
                         f'Detached local terminal as requested; however, the pause request was NOT confirmed in the durable ledger '
-                        f'(write lock busy/timed out; observed status remains {status_val}{op_suffix_en}; cleanup_confirmed=False, '
+                        f'({reason_en}; observed status remains {status_val}{op_suffix_en}; cleanup_confirmed=False, '
                         f'neither paused nor cleaned state was fabricated).\n'
                         f'Reconcile status & cleanup later: {cli_takeover} (or resume: {cli_takeover} --resume / {cli_continue})',
                     )
@@ -334,9 +380,11 @@ class ChatController:
         or pre-mutates local status to 'pausing' before the bounded SQLite transaction commits.
         """
         self.exiting = True
+        self._pending_settlement_owner = None
         self.detach_persist_confirmed = False
         self.detach_persisted_status = None
         self.detach_persist_error = None
+        self.detach_persist_permanent = False
         self.dialogue.stop_signal.set()
         self.dialogue.stop_requested = True
         try:
@@ -399,8 +447,11 @@ class ChatController:
                         self.detach_persisted_status = committed_status
                         self.state = {**self.state, 'status': committed_status}
                 except Exception as error:
+                    from plumb.persistence.write_gate import is_transient_storage_busy
+
                     self.detach_persist_confirmed = False
                     self.detach_persist_error = str(error)
+                    self.detach_persist_permanent = not is_transient_storage_busy(error)
             elif not self.task_id:
                 self.detach_persist_confirmed = True
         finally:
@@ -498,12 +549,27 @@ class ChatController:
 
     def cancel_authorization(self) -> None:
         self.authorization_action = None
+        self._cards_ui_mutation_seq += 1
+        self._cards_version += 1
         self._cached_pending_cards = tuple(
             c for c in self._cached_pending_cards if getattr(c, 'kind', None) != 'authorization'
         )
         if self.conversation is not None:
             self._pending_cards_cache_key = self._current_cards_key()
         self.state_version += 1
+
+    def dismiss_task_recovery(self, card_id: str) -> None:
+        if card_id:
+            self._dismissed_recovery_cards.add(card_id)
+        self._cards_ui_mutation_seq += 1
+        self._cards_version += 1
+        self._cached_pending_cards = tuple(
+            c for c in self._cached_pending_cards if getattr(c, 'card_id', None) != card_id
+        )
+        if self.conversation is not None:
+            self._pending_cards_cache_key = self._current_cards_key()
+        self.state_version += 1
+        self.poll_version += 1
 
     def submit(self, text):
         with self._io_lock:
@@ -549,6 +615,7 @@ class ChatController:
         self.dialogue.poll(service)
 
     def apply_action(self, action, *, text='', criteria=(), message_id=None, proposal_turn_id=None):
+        self._pending_settlement_owner = None
         settings = self.terminal.settings.as_dict() if self.terminal.settings else None
         result = self.terminal._service().request_conversation_action(
             self.conversation['conversation_id'], action=action, text=text, settings=settings,
@@ -573,15 +640,72 @@ class ChatController:
             self.requested_run = (result['task_id'], result['action_id'])
             self._launch_requested()
 
-    def apply_delta_batch(self, batch):
+    def _try_prefetch_research_outside_lock(self, batch, *, coalesce_task_poll: bool):
+        conv = self.conversation
+        if not isinstance(conv, dict) or batch.cursor.conversation_id != conv.get('conversation_id'):
+            return None, self._conversation_generation
+        tid = conv.get('task_id')
+        pre_gen = self._conversation_generation
+        worker_done = self.worker is not None and self.done.is_set()
+        if not tid or worker_done or not (batch.task_changed or self._deferred_task_poll):
+            return None, pre_gen
+        urgent = self.exiting or (self.state.get('task_id') != tid)
+        if coalesce_task_poll and not urgent and (time.monotonic() - self._last_research_poll_at) < self.RESEARCH_POLL_INTERVAL_S:
+            return 'defer', pre_gen
+        service = self.terminal._service()
+        cur_ver = self._task_version_for(service, tid)
+        if (
+            cur_ver is not None
+            and self.state.get('task_id') == tid
+            and self._last_task_version_id == tid
+            and cur_ver == self._last_task_version
+            and (not self._inspector_open or self._agents_history_loaded)
+        ):
+            return None, pre_gen
+        return self._fetch_research_snapshot(service, tid, include_history=bool(self._inspector_open)), pre_gen
+
+    def _apply_research_delta_locked(
+        self, service, batch, *, prefetched, pre_gen: int, generation: int,
+        conv_changed: bool, coalesce_task_poll: bool,
+    ) -> bool:
+        worker_done = self.worker is not None and self.done.is_set()
+        if not self.task_id or not (batch.task_changed or self._deferred_task_poll or worker_done):
+            return False
+        urgent = worker_done or self.exiting or conv_changed or (self.state.get('task_id') != self.task_id)
+        now_mono = time.monotonic()
+        within_window = (now_mono - self._last_research_poll_at) < self.RESEARCH_POLL_INTERVAL_S
+        if not urgent and coalesce_task_poll and within_window:
+            self._deferred_task_poll = True
+            return False
+        self._deferred_task_poll = False
+        self._last_research_poll_at = now_mono
+        valid_prefetch = (
+            prefetched
+            if (
+                isinstance(prefetched, dict)
+                and pre_gen == generation
+                and prefetched.get('task_id') == self.task_id
+                and not worker_done
+            )
+            else None
+        )
+        return self._poll_research(
+            service,
+            skip_stream=True,
+            prefetched=valid_prefetch,
+            include_history=bool(self._inspector_open),
+        )
+
+    def apply_delta_batch(self, batch, *, coalesce_task_poll: bool = False):
         """Apply one incremental UiDeltaBatch from PlumbService.subscribe_updates without full polling."""
+        prefetched, pre_gen = self._try_prefetch_research_outside_lock(
+            batch, coalesce_task_poll=coalesce_task_poll,
+        )
         with self._io_lock:
             if self.diagnostics is not None:
                 for notice in self.diagnostics.take_notices():
                     self.notice(notice)
-            if self.conversation is None:
-                return
-            if batch.cursor.conversation_id != self.conversation.get('conversation_id'):
+            if self.conversation is None or batch.cursor.conversation_id != self.conversation.get('conversation_id'):
                 return
             generation = self._conversation_generation
             service = self.terminal._service()
@@ -591,74 +715,233 @@ class ChatController:
             for sid, seq in batch.cursor.research_map().items():
                 if seq > self.cursors.get(sid, 0):
                     self.cursors[sid] = seq
+            batch_exp = getattr(batch.cursor, 'card_expiry_at', None)
+            if self._cards_expiry_at is None and isinstance(batch_exp, (int, float)):
+                try:
+                    if float(batch_exp) > float(self._cards_clock_fn()):
+                        self._cards_expiry_at = float(batch_exp)
+                except Exception:
+                    pass
+            conv_changed = False
             if batch.conversation_changed:
-                self._messages(service)
+                conv_changed = self._messages(service)
                 if self._conversation_generation != generation:
                     return
-            task_updated = False
-            if self.task_id and (batch.task_changed or (self.worker is not None and self.done.is_set())):
-                task_updated = self._poll_research(service, skip_stream=True)
+            task_updated = self._apply_research_delta_locked(
+                service, batch, prefetched=prefetched, pre_gen=pre_gen,
+                generation=generation, conv_changed=conv_changed, coalesce_task_poll=coalesce_task_poll,
+            )
             prev_dlg_state = (bool(self.dialogue.working), self.dialogue.reply_state_text)
             dialogue_settled = bool(self.dialogue.working and self.dialogue.done.is_set())
             self.dialogue.poll(service, skip_stream=True)
             dlg_changed = (bool(self.dialogue.working), self.dialogue.reply_state_text) != prev_dlg_state
+            cards_delta = bool(getattr(batch, 'cards_changed', False))
             self._launch_requested()
             # Streaming token deltas do NOT bump state_version (keeps ViewModel & Inspector caches hot!)
-            if batch.conversation_changed or task_updated or dialogue_settled or dlg_changed:
+            if conv_changed or task_updated or dialogue_settled or dlg_changed or cards_delta:
                 self.state_version += 1
             self.poll_version += 1
-            if batch.conversation_changed or batch.task_changed or dialogue_settled:
+            if (
+                conv_changed
+                or cards_delta
+                or (batch.task_changed and not self._deferred_task_poll)
+                or task_updated
+                or dialogue_settled
+            ):
                 self._bump_cards_locked(service)
+
+    def flush_deferred_research_poll(self) -> bool:
+        """Flush a coalesced 200ms research snapshot refresh without full stream directory scans."""
+        conv = self.conversation
+        tid = conv.get('task_id') if isinstance(conv, dict) else None
+        if not self._deferred_task_poll or not tid:
+            return False
+        pre_gen = self._conversation_generation
+        service = self.terminal._service()
+        cur_ver = self._task_version_for(service, tid)
+        unchanged = (
+            cur_ver is not None
+            and self.state.get('task_id') == tid
+            and self._last_task_version_id == tid
+            and cur_ver == self._last_task_version
+            and (not self._inspector_open or self._agents_history_loaded)
+        )
+        snap = (
+            None
+            if unchanged
+            else self._fetch_research_snapshot(service, tid, include_history=bool(self._inspector_open))
+        )
+        if not self._io_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._conversation_generation != pre_gen or self.task_id != tid or not self._deferred_task_poll:
+                return False
+            self._deferred_task_poll = False
+            self._last_research_poll_at = time.monotonic()
+            updated = self._poll_research(
+                service, skip_stream=True, prefetched=snap, include_history=bool(self._inspector_open),
+            )
+            if updated:
+                self.state_version += 1
+            self.poll_version += 1
+            self._bump_cards_locked(service)
+            return True
+        finally:
+            self._io_lock.release()
 
     def _current_cards_key(self):
         if self.conversation is None:
             return None
+        exp = self._cards_expiry_at
+        clk = self._cards_clock_fn
+        expired = False
+        if exp is not None and callable(clk):
+            try:
+                expired = float(clk()) >= float(exp)
+            except Exception:
+                expired = False
+        exp_token = ('expired', exp) if expired else exp
         return (
             self.conversation['conversation_id'],
             self._cards_version,
             current_lang(),
             repr(self.authorization_action),
             bool(self.dialogue.reply_paused),
+            self._cards_ui_mutation_seq,
+            tuple(sorted(self._dismissed_recovery_cards)),
+            exp_token,
         )
 
     def _bump_cards_locked(self, service=None):
         self._cards_version += 1
         return self._refresh_pending_cards_locked(service)
 
+    def _filter_dismissed_cards(self, cards: tuple) -> tuple:
+        if not cards:
+            return ()
+        dismissed = self._dismissed_recovery_cards
+        auth_none = self.authorization_action is None
+        return tuple(
+            c for c in cards
+            if not (dismissed and getattr(c, 'kind', None) == 'task_recovery' and getattr(c, 'card_id', None) in dismissed)
+            and not (auth_none and getattr(c, 'kind', None) == 'authorization' and getattr(c, 'card_id', None) == 'auth:manual')
+        )
+
     def _refresh_pending_cards_locked(self, service=None):
         if self.conversation is None:
             self._cached_pending_cards = ()
             self._pending_cards_cache_key = None
+            self._cards_expiry_at = None
+            self._pending_cards_retry_needed = False
+            self._cards_fail_streak = 0
+            self._cards_retry_after = 0.0
+            self._cards_failed_key = None
             return ()
         conv_id = self.conversation['conversation_id']
         service = service or self.terminal._service()
         fn = getattr(service, 'pending_interaction_cards', None)
+        clk = getattr(getattr(getattr(service, '_kernel', None), '_clock', None), 'now', None) or time.time
+        self._cards_clock_fn = clk
         if not callable(fn):
             self._cached_pending_cards = ()
+            self._cards_expiry_at = None
+            self._pending_cards_retry_needed = False
+            self._cards_fail_streak = 0
+            self._cards_retry_after = 0.0
+            self._cards_failed_key = None
             self._pending_cards_cache_key = self._current_cards_key()
             return ()
         key = self._current_cards_key()
-        if key == self._pending_cards_cache_key:
+        if key == self._pending_cards_cache_key and not self._pending_cards_retry_needed:
             return self._cached_pending_cards
-        try:
+        pre_gen = self._conversation_generation
+        pre_mut = self._cards_ui_mutation_seq
+        pre_auth = self.authorization_action
+
+        def _call_cards(auth_val):
             if supports_kwarg(fn, 'reply_paused'):
-                cards = tuple(fn(
+                return tuple(fn(
                     conv_id,
-                    authorization_action=self.authorization_action,
+                    authorization_action=auth_val,
                     reply_paused=bool(self.dialogue.reply_paused),
                 ))
-            else:
-                cards = tuple(fn(conv_id, authorization_action=self.authorization_action))
+            return tuple(fn(conv_id, authorization_action=auth_val))
+
+        try:
+            cards = _call_cards(pre_auth)
+            if self._conversation_generation != pre_gen or self.conversation is None or self.conversation.get('conversation_id') != conv_id:
+                return self._cached_pending_cards
+            if self._cards_ui_mutation_seq != pre_mut and self.authorization_action != pre_auth:
+                cards = _call_cards(self.authorization_action)
         except Exception:
-            cards = ()
+            if self._conversation_generation != pre_gen or self.conversation is None or self.conversation.get('conversation_id') != conv_id:
+                return self._cached_pending_cards
+            delay = min(2.0, 0.25 * (2 ** min(self._cards_fail_streak, 3)))
+            self._cards_fail_streak = min(self._cards_fail_streak + 1, 4)
+            self._pending_cards_retry_needed = True
+            self._cards_retry_after = time.monotonic() + delay
+            self._cards_failed_key = key
+            return self._cached_pending_cards
+
+        exp_ok = True
+        next_exp = None
+        exp_fn = getattr(service, 'next_card_expiry_at', None)
+        if callable(exp_fn):
+            try:
+                raw_exp = exp_fn(conv_id)
+                now_val = float(clk())
+                next_exp = float(raw_exp) if (isinstance(raw_exp, (int, float)) and float(raw_exp) > now_val) else None
+            except Exception:
+                exp_ok = False
+                prev_exp = self._cards_expiry_at
+                try:
+                    now_val = float(clk())
+                    next_exp = prev_exp if (isinstance(prev_exp, (int, float)) and float(prev_exp) > now_val) else None
+                except Exception:
+                    next_exp = prev_exp
+
+        if self._conversation_generation != pre_gen or self.conversation is None or self.conversation.get('conversation_id') != conv_id:
+            return self._cached_pending_cards
+        self._cards_expiry_at = next_exp
+        cards = self._filter_dismissed_cards(cards)
         self._cached_pending_cards = cards
-        self._pending_cards_cache_key = key
+        self._pending_cards_cache_key = self._current_cards_key()
+        if exp_ok:
+            self._pending_cards_retry_needed = False
+            self._cards_fail_streak = 0
+            self._cards_retry_after = 0.0
+            self._cards_failed_key = None
+        else:
+            delay = min(2.0, 0.25 * (2 ** min(self._cards_fail_streak, 3)))
+            self._cards_fail_streak = min(self._cards_fail_streak + 1, 4)
+            self._pending_cards_retry_needed = True
+            self._cards_retry_after = time.monotonic() + delay
+            self._cards_failed_key = self._pending_cards_cache_key
         return cards
+
+    def pending_cards_retry_delay_s(self) -> float | None:
+        if self.conversation is None:
+            return None
+        cur_key = self._current_cards_key()
+        now_m = time.monotonic()
+        if self._pending_cards_retry_needed and cur_key == self._cards_failed_key:
+            return max(0.05, self._cards_retry_after - now_m)
+        if cur_key != self._pending_cards_cache_key:
+            return 0.05
+        if self._pending_cards_retry_needed:
+            return max(0.05, self._cards_retry_after - now_m)
+        return None
 
     def pending_cards_stale(self) -> bool:
         if self.conversation is None:
             return False
-        return self._current_cards_key() != self._pending_cards_cache_key
+        cur_key = self._current_cards_key()
+        now_m = time.monotonic()
+        if self._pending_cards_retry_needed and cur_key == self._cards_failed_key:
+            return now_m >= self._cards_retry_after
+        if cur_key != self._pending_cards_cache_key:
+            return True
+        return bool(self._pending_cards_retry_needed and now_m >= self._cards_retry_after)
 
     def refresh_pending_cards(self) -> tuple:
         if not self._io_lock.acquire(timeout=0.05):
@@ -674,7 +957,8 @@ class ChatController:
         if self.conversation is None:
             return ()
         key = self._current_cards_key()
-        if key == self._pending_cards_cache_key:
+        retry_due = bool(self._pending_cards_retry_needed and time.monotonic() >= self._cards_retry_after)
+        if key == self._pending_cards_cache_key and not retry_due:
             return self._cached_pending_cards
         if allow_io is None:
             try:
@@ -685,13 +969,14 @@ class ChatController:
             except RuntimeError:
                 allow_io = True
         if not allow_io:
+            filtered = self._filter_dismissed_cards(self._cached_pending_cards)
             if (
                 self._pending_cards_cache_key is not None
                 and len(self._pending_cards_cache_key) >= 3
                 and self._pending_cards_cache_key[2] != current_lang()
             ):
-                return tuple(localize_pending_card(c) for c in self._cached_pending_cards)
-            return self._cached_pending_cards
+                return tuple(localize_pending_card(c) for c in filtered)
+            return filtered
         with self._io_lock:
             return self._refresh_pending_cards_locked()
 
@@ -702,7 +987,10 @@ class ChatController:
                 service = self.terminal._service()
                 reset_fn = getattr(service, 'reset_provider_quota_circuit', None)
                 if callable(reset_fn):
-                    reset_fn()
+                    if supports_kwarg(reset_fn, 'task_id'):
+                        reset_fn(task_id=self.task_id)
+                    else:
+                        reset_fn()
                 self.dialogue.poll(service, skip_stream=True)
             self.poll_version += 1
             self._bump_cards_locked()
@@ -747,7 +1035,7 @@ class ChatController:
                 self.notice(tr(
                     '外部条件已保存，尝试自动恢复执行时未成功：',
                     'External prerequisite saved, but auto-resume failed: ',
-                ) + str(error))
+                ) + translate_system_text(str(error)))
 
     def save_configuration_roots(self, text, *, action_metadata=None, emit_notice: bool = True):
         with self._io_lock:
@@ -804,32 +1092,328 @@ class ChatController:
 
     def _launch_requested(self):
         if self.requested_run and not self.working and not self.exiting:
-            task_id, action_id = self.requested_run
+            req = self.requested_run
             self.requested_run = None
-            self._launch(task_id, action_id=action_id)
+            if len(req) == 3:
+                task_id, action_id, inv_id = req
+            else:
+                task_id, action_id, inv_id = req[0], req[1], None
+            self._launch(task_id, action_id=action_id, invocation_id=inv_id)
 
-    def _launch(self, task_id=None, *, action_id=None):
+    def _launch(self, task_id=None, *, action_id=None, invocation_id=None):
         self.done = Event()
         self.run_error = None
+        self.run_dispatch_error = None
+        self.summary_persist_error = None
+        self.run_settlement_pending = False
+        self._settlement_reconcile_aborted_task_id = None
         self.interrupted = False
         self.disarm_interrupt()
         self.run_task_id = task_id or self.task_id
         self.run_conversation_id = self.conversation['conversation_id']
-        self.worker = Thread(target=self._run, args=(self.run_task_id, action_id),
-                             name=f'plumb-chat-{self.run_task_id}', daemon=True)
+        self.run_invocation_id = invocation_id
+        self.run_owner_gen = self._conversation_generation
+        self.worker = Thread(
+            target=self._run,
+            args=(self.run_task_id, action_id, invocation_id),
+            name=f'plumb-chat-{self.run_task_id}',
+            daemon=True,
+        )
         self.worker.start()
 
-    def _run(self, task_id, action_id=None):
-        try:
-            if action_id:
-                result = self.terminal._service().run_conversation_action(action_id)
-                self.run_error = result.get('error')
+    def _apply_invocation_result(self, result, task_id) -> None:
+        if not isinstance(result, dict):
+            self.run_dispatch_error = None
+            self.run_error = None
+            self.run_settlement_pending = False
+            return
+        if result.get('invocation_id') and not self.run_invocation_id:
+            self.run_invocation_id = str(result['invocation_id'])
+        is_pending = bool(result.get('settlement_pending'))
+        dispatch_failed = (result.get('dispatch_state') == 'failed') or (result.get('dispatch_error') is not None)
+        self.run_dispatch_error = (
+            str(result.get('dispatch_error') or result.get('error') or 'Execution failed')
+            if dispatch_failed
+            else None
+        )
+        self.run_error = self.run_dispatch_error if dispatch_failed else result.get('error')
+        self.run_settlement_pending = is_pending
+        if is_pending:
+            now_m = time.monotonic()
+            self._settlement_reconcile_needed = True
+            self._settlement_reconcile_started_at = now_m
+            self._settlement_reconcile_attempts = 0
+            self._settlement_reconcile_next_at = now_m + 0.25
+            if not dispatch_failed and not self.interrupted and not self.exiting and self.run_invocation_id:
+                self._pending_settlement_owner = (
+                    self.run_owner_gen,
+                    self.run_conversation_id,
+                    task_id,
+                    self.run_invocation_id,
+                )
             else:
-                self.terminal._service().run(task_id)
+                self._pending_settlement_owner = None
+
+    def _run(self, task_id, action_id=None, invocation_id=None):
+        try:
+            service = self.terminal._service()
+            if invocation_id and callable(getattr(service, 'run_invocation', None)):
+                self.run_invocation_id = invocation_id
+                result = service.run_invocation(invocation_id)
+                self._apply_invocation_result(result, task_id)
+            elif action_id:
+                result = service.run_conversation_action(action_id)
+                self._apply_invocation_result(result, task_id)
+            elif callable(getattr(service, 'enqueue', None)) and callable(getattr(service, 'run_invocation', None)):
+                invocation = service.enqueue(task_id)
+                self.run_invocation_id = invocation['invocation_id']
+                result = service.run_invocation(self.run_invocation_id)
+                self._apply_invocation_result(result, task_id)
+            else:
+                service.run(task_id)
         except Exception as error:
-            self.run_error = str(error)
+            self.run_dispatch_error = str(error) or type(error).__name__
+            self.run_error = self.run_dispatch_error
+            self.run_settlement_pending = False
+            self._pending_settlement_owner = None
         finally:
             self.done.set()
+
+    def needs_settlement_poll(self) -> bool:
+        """O(1) lock-free check whether background settlement receipt reconciliation or finish retry is due."""
+        if self.exiting or self._exit_cleanup_inflight or self.working:
+            return False
+        now_m = time.monotonic()
+        if self._settlement_reconcile_needed and now_m >= self._settlement_reconcile_next_at:
+            return True
+        if (
+            not self._settlement_reconcile_needed
+            and self._pending_run_finish is not None
+            and now_m >= self._pending_run_finish_next_at
+        ):
+            return True
+        return False
+
+    def _has_pending_settlement_artifacts(self, service, task_id: str | None) -> bool:
+        if not task_id:
+            return False
+        if any(isinstance(a, dict) and a.get('settlement_busy_pending') for a in (self.agents or ())):
+            return True
+        sched = getattr(service, '_scheduler', None)
+        iter_fn = getattr(sched, '_iter_pending_finals', None)
+        if callable(iter_fn):
+            try:
+                for _inv_id, pdata in iter_fn():
+                    if isinstance(pdata, dict) and pdata.get('task_id') == task_id:
+                        return True
+            except Exception:
+                return True
+        return False
+
+    def _finish_settlement_locked(self, error: str | None) -> None:
+        """The worker may have queued a summary before either /continue or polling settled its receipt."""
+        if not self.run_settlement_pending:
+            error = self.run_error or error
+        self._settlement_reconcile_needed = False
+        self._settlement_reconcile_next_at = 0.0
+        self._settlement_reconcile_started_at = 0.0
+        self._settlement_reconcile_attempts = 0
+        self.run_settlement_pending = False
+        self._pending_settlement_owner = None
+        self.run_error = self.run_dispatch_error or error
+        ctx = self._pending_run_finish
+        if ctx is not None and ctx['task_id'] == self.task_id:
+            if ctx.get('run_settlement_pending') or ctx.get('run_error') != self.run_error:
+                ctx['cached_summary'] = None
+            ctx.update(run_error=self.run_error, run_settlement_pending=False, started_at=time.monotonic())
+            self._pending_run_finish_next_at = 0.0
+
+    def _abort_settlement_reconcile_locked(self, error: BaseException | str) -> None:
+        err_str = str(error) or (type(error).__name__ if isinstance(error, BaseException) else 'settlement_error')
+        self._settlement_reconcile_aborted_task_id = self.task_id or '__aborted__'
+        self._finish_settlement_locked(err_str)
+        clean_err = translate_system_text(err_str)
+        self.notice(tr(
+            f'待落库收尾回执写入失败：{clean_err}',
+            f'Failed to persist pending settlement receipt: {clean_err}',
+        ))
+
+    def _finish_continued_settlement_locked(self, service) -> bool:
+        if not self._settlement_reconcile_needed and self._pending_run_finish is None:
+            return True
+        requests = (self.state.get('scheduler') or {}).get('requests', ())
+        receipt = next((r for r in requests if r.get('invocation_id') == self.run_invocation_id), {})
+        if (
+            self.run_settlement_pending
+            and receipt.get('settled') is False
+            and receipt.get('status') != 'queued'
+            and self._has_pending_settlement_artifacts(service, self.task_id)
+        ):
+            self.notice(tr('调度回执仍待落库，稍后会自动重试。', 'Dispatch receipt still pending. Will retry shortly.'))
+            return False
+        if self._settlement_reconcile_needed:
+            self._finish_settlement_locked(receipt.get('error'))
+            if receipt.get('status') == 'queued' and not self.run_error:
+                # The same invocation is continuing. Its summary belongs to the final round.
+                self._pending_run_finish = None
+                self._pending_run_finish_next_at = 0.0
+        if self._flush_pending_run_finish(service):
+            self._messages(service)
+        if self._pending_run_finish is not None and self.state.get('status') == 'running':
+            self.notice(tr(
+                '上一轮摘要仍在重试保存。保存后请再输入 /continue。',
+                'Saving the previous summary is still pending. Run /continue again once it is saved.',
+            ))
+            return False
+        return True
+
+    def _reconcile_pending_settlements_locked(self, service, *, refresh_research: bool = True) -> bool:
+        from plumb.persistence.write_gate import is_transient_storage_busy
+
+        if self.conversation is None or self.exiting or self.working:
+            return False
+        changed = False
+
+        if self._settlement_reconcile_needed and time.monotonic() >= self._settlement_reconcile_next_at:
+            if self._settlement_reconcile_started_at <= 0.0:
+                self._settlement_reconcile_started_at = time.monotonic()
+            tid = self.task_id
+            had_busy = False
+            permanent_error: BaseException | None = None
+            kernel = getattr(service, '_kernel', None)
+            rec_inf = getattr(kernel, 'reconcile_inflight', None)
+            if tid and callable(rec_inf):
+                try:
+                    if rec_inf(tid):
+                        changed = True
+                except Exception as err:
+                    if is_transient_storage_busy(err):
+                        had_busy = True
+                    else:
+                        permanent_error = err
+            sched = getattr(service, '_scheduler', None)
+            rec_pend = getattr(sched, 'reconcile_pending', None)
+            if permanent_error is None and callable(rec_pend):
+                try:
+                    if supports_kwarg(rec_pend, 'timeout_s') and supports_kwarg(rec_pend, 'attempts'):
+                        rec_pend(timeout_s=0.5, attempts=1)
+                    else:
+                        rec_pend()
+                    changed = True
+                except Exception as err:
+                    if is_transient_storage_busy(err):
+                        had_busy = True
+                    else:
+                        permanent_error = err
+
+            if permanent_error is not None:
+                self._abort_settlement_reconcile_locked(permanent_error)
+                changed = True
+            else:
+                # 8-gate ownership check before auto-relaunching a reconciled 'queued' invocation
+                owner = self._pending_settlement_owner
+                relaunched = False
+                inv_doc = None
+                if owner is not None and not had_busy and self.run_dispatch_error is None:
+                    own_gen, own_cid, own_tid, own_inv_id = owner
+                    store = getattr(service, '_store', None)
+                    repo = getattr(store, '_repo', None)
+                    if (
+                        self._conversation_generation == own_gen
+                        and self.conversation is not None
+                        and self.conversation.get('conversation_id') == own_cid
+                        and self.task_id == own_tid
+                        and not self.working
+                        and not self.exiting
+                        and not self.interrupted
+                        and not self.force_detached_exit
+                        and store is not None
+                        and repo is not None
+                    ):
+                        try:
+                            from plumb.service.recovery import _operator_stopped
+
+                            loaded_task = store.load_task(own_tid)
+                            loaded_inv = repo.load('dispatch_requests', own_inv_id)
+                            inv_doc = (
+                                loaded_inv[0]
+                                if (isinstance(loaded_inv, tuple) and isinstance(loaded_inv[0], dict))
+                                else None
+                            )
+                            inv_status = inv_doc.get('status') if inv_doc else None
+                            if (
+                                loaded_task is not None
+                                and loaded_task.record.status == 'running'
+                                and inv_status == 'queued'
+                                and inv_doc.get('error') is None
+                                and not _operator_stopped(store, own_tid)
+                            ):
+                                self._pending_settlement_owner = None
+                                self._settlement_reconcile_needed = False
+                                self._settlement_reconcile_next_at = 0.0
+                                self._settlement_reconcile_started_at = 0.0
+                                self._settlement_reconcile_attempts = 0
+                                self.run_settlement_pending = False
+                                self._pending_run_finish = None
+                                self._pending_run_finish_next_at = 0.0
+                                self._launch(own_tid, invocation_id=own_inv_id)
+                                relaunched = True
+                                changed = True
+                        except Exception as err:
+                            if is_transient_storage_busy(err):
+                                had_busy = True
+                            else:
+                                self._abort_settlement_reconcile_locked(err)
+                                changed = True
+
+                if tid and not relaunched and self._settlement_reconcile_needed and refresh_research:
+                    self._last_task_version = None
+                    if self._poll_research(service, skip_stream=True, include_history=bool(self._inspector_open)):
+                        changed = True
+
+                if not relaunched and self._settlement_reconcile_needed:
+                    still_pending = had_busy or self._has_pending_settlement_artifacts(service, tid)
+                    if still_pending:
+                        max_wait_s = 15.0 if self._oneshot_cli_mode else 60.0
+                        if (time.monotonic() - self._settlement_reconcile_started_at) >= max_wait_s:
+                            self._abort_settlement_reconcile_locked(
+                                self.run_error or 'Repository write lock remained busy during final settlement.'
+                            )
+                            changed = True
+                        else:
+                            self._settlement_reconcile_attempts += 1
+                            backoff = min(2.0, 0.25 * (2 ** min(self._settlement_reconcile_attempts - 1, 3)))
+                            self._settlement_reconcile_needed = True
+                            self._settlement_reconcile_next_at = time.monotonic() + backoff
+                    else:
+                        self._finish_settlement_locked((inv_doc or {}).get('error'))
+
+        if (
+            not self._settlement_reconcile_needed
+            and self._pending_run_finish is not None
+            and time.monotonic() >= self._pending_run_finish_next_at
+        ):
+            if self._flush_pending_run_finish(service):
+                self._messages(service)
+                changed = True
+        return changed
+
+    def reconcile_pending_settlements(self) -> bool:
+        """Non-blocking background reconciliation of deferred scheduler/session settlement receipts."""
+        if not self._io_lock.acquire(timeout=0.05):
+            return False
+        try:
+            if self.conversation is None or self.exiting or self.working:
+                return False
+            service = self.terminal._service()
+            changed = self._reconcile_pending_settlements_locked(service, refresh_research=True)
+            if changed:
+                self.state_version += 1
+                self.poll_version += 1
+                self._bump_cards_locked(service)
+            return changed
+        finally:
+            self._io_lock.release()
 
     def try_poll(self) -> bool:
         if not self._io_lock.acquire(blocking=False):
@@ -849,60 +1433,285 @@ class ChatController:
                 return
             generation = self._conversation_generation
             service = self.terminal._service()
+            settle_changed = (
+                self._reconcile_pending_settlements_locked(service, refresh_research=False)
+                if self.needs_settlement_poll()
+                else False
+            )
             conv_changed = self._messages(service)
             if self._conversation_generation != generation:
                 return
             task_updated = False
+            was_deferred = self._deferred_task_poll
+            self._deferred_task_poll = False
+            self._last_research_poll_at = time.monotonic()
             if self.task_id:
-                task_updated = self._poll_research(service)
+                if settle_changed:
+                    self._last_task_version = None
+                want_hist = bool(self._inspector_open) if was_deferred else True
+                task_updated = self._poll_research(service, include_history=want_hist)
             prev_dlg_state = (bool(self.dialogue.working), self.dialogue.reply_state_text)
             self.dialogue.poll(service)
             dlg_changed = (bool(self.dialogue.working), self.dialogue.reply_state_text) != prev_dlg_state
+            exit_changed = False
+            if (
+                self.exiting
+                and not self.force_detached_exit
+                and self.detach_persist_error is not None
+                and not self.working
+                and not self.dialogue.working
+            ):
+                if (
+                    not self.detach_persist_permanent
+                    and self.task_id
+                    and self.state.get('status') not in _SETTLED
+                ):
+                    try:
+                        self.pause(source='exit_reconcile')
+                        self.detach_persist_error = None
+                        self.detach_persist_confirmed = True
+                    except Exception as error:
+                        from plumb.persistence.write_gate import is_transient_storage_busy
+
+                        self.detach_persist_error = str(error)
+                        self.detach_persist_permanent = not is_transient_storage_busy(error)
+                        self.force_detached_exit = True
+                elif not self.ready_to_exit:
+                    self.force_detached_exit = True
+                else:
+                    self.detach_persist_error = None
+                exit_changed = True
             self._launch_requested()
-            if conv_changed or task_updated or dlg_changed:
+            if settle_changed or conv_changed or task_updated or dlg_changed or exit_changed:
                 self.state_version += 1
             self.poll_version += 1
             self._bump_cards_locked(service)
 
-    def _task_version(self, service):
+    def _task_version_for(self, service, task_id):
         repo = getattr(getattr(service, '_store', None), '_repo', None)
         version_fn = getattr(repo, 'task_version', None)
         if not callable(version_fn):
             return None
         try:
             if supports_positional_arg(version_fn, 0):
-                return version_fn(self.task_id)
+                return version_fn(task_id)
             return version_fn()
         except Exception:
             return None
 
-    def _refresh_zero_days(self, service, state):
+    def _task_version(self, service):
+        return self._task_version_for(service, self.task_id)
+
+    def _compute_zero_days(self, service, state) -> list:
         if not isinstance(state, dict) or not state.get('task_id'):
-            self._cached_zero_days = []
-            return
+            return []
         if any(key in state for key in ('zero_day_outputs', 'zero_day_output', 'zero_day_exported',
                                         'zero_day_events', 'events')):
-            self._cached_zero_days = []
-            return
+            return []
         store = getattr(service, '_store', None)
         if store is None or not hasattr(store, 'list_events'):
-            self._cached_zero_days = []
-            return
+            return []
         try:
             events = list_task_events(
                 store, state['task_id'], kinds=('zero_day_exported', 'zero_day_retracted'),
             )
         except Exception:
-            return
-        self._cached_zero_days = extract_zero_day_findings({'events': events})
+            return list(self._cached_zero_days)
+        return extract_zero_day_findings({'events': events})
 
-    def _poll_research(self, service, *, skip_stream=False) -> bool:
+    def _fetch_research_snapshot(self, service, task_id: str, *, include_history: bool = True) -> dict:
+        pre_state_ver = self.state_version
+        store = getattr(service, '_store', None)
+        has_repo_version = (
+            store is not None
+            and getattr(store, '_repo', None) is not None
+            and callable(getattr(store._repo, 'task_version', None))
+        )
+        use_scope = store is not None and getattr(store, '_repo', None) is not None
+        cm = store_read_scope(store, task_id) if use_scope else contextlib.nullcontext()
+        with cm:
+            ver_before = self._task_version_for(service, task_id)
+            state = service.status(task_id)
+            if hasattr(service, 'progress'):
+                state['progress'] = service.progress(task_id)
+            if supports_kwarg(service.agents, 'include_history'):
+                agents = service.agents(task_id, include_history=include_history)
+                history_loaded = bool(include_history)
+            else:
+                agents = service.agents(task_id)
+                history_loaded = True
+            state['research_members'] = agents
+            state['research_handoffs'] = research_handoffs(agents, state)
+            zero_days = self._compute_zero_days(service, state)
+            ver_after = self._task_version_for(service, task_id)
+        version_torn = bool(
+            (has_repo_version and (ver_before is None or ver_after is None or ver_before != ver_after))
+            or (isinstance(state, dict) and 'task_version' in state and state.get('task_version') is None)
+        )
+        clean_version = ver_before if (not version_torn and ver_before is not None and ver_before == ver_after) else None
+        return {
+            'task_id': task_id,
+            'task_version': clean_version,
+            'has_repo_version': has_repo_version,
+            'version_torn': version_torn,
+            'pre_state_version': pre_state_ver,
+            'state': state,
+            'agents': agents,
+            'zero_days': zero_days,
+            'history_loaded': history_loaded,
+        }
+
+    def _apply_research_snapshot_locked(self, snap: dict, *, service=None) -> None:
+        state = snap['state']
+        self.agents = snap['agents']
+        self.state = state
+        self._agents_history_loaded = bool(snap.get('history_loaded'))
+        svc = service if service is not None else self.terminal._service()
+        if (
+            self._settlement_reconcile_aborted_task_id != snap['task_id']
+            and self._has_pending_settlement_artifacts(svc, snap['task_id'])
+        ):
+            self._settlement_reconcile_needed = True
+            if self._settlement_reconcile_started_at <= 0.0:
+                self._settlement_reconcile_started_at = time.monotonic()
+            if self._settlement_reconcile_next_at <= 0.0:
+                self._settlement_reconcile_next_at = time.monotonic() + 0.25
+        self._note_status_change()
+        self._cached_zero_days = list(snap.get('zero_days') or ())
+        project_leader_inputs(self.transcript, state.get('leader_inputs', ()), time.time())
+        cur_ver = snap.get('task_version')
+        if snap.get('version_torn'):
+            self._last_task_version = None
+            self._last_task_version_id = snap['task_id']
+            self._deferred_task_poll = True
+        elif cur_ver is not None:
+            self._last_task_version = cur_ver
+            self._last_task_version_id = snap['task_id']
+        elif not snap.get('has_repo_version') and isinstance(state, dict) and state.get('task_version') is not None:
+            self._last_task_version = state['task_version']
+            self._last_task_version_id = snap['task_id']
+        else:
+            self._last_task_version = None
+
+    def _merge_partial_state_locked(self, new_state: dict) -> None:
+        if not isinstance(new_state, dict):
+            self.state = new_state
+            return
+        merged = dict(new_state)
+        if 'research_members' not in merged and self.agents:
+            merged['research_members'] = self.agents
+        if 'research_handoffs' not in merged and isinstance(self.state, dict) and 'research_handoffs' in self.state:
+            merged['research_handoffs'] = self.state['research_handoffs']
+        if 'progress' not in merged and isinstance(self.state, dict) and 'progress' in self.state:
+            merged['progress'] = self.state['progress']
+        self.state = merged
+        self._last_task_version = None
+        self._deferred_task_poll = True
+        self._note_status_change()
+
+    def needs_agent_history(self) -> bool:
+        if not (self.task_id and self.agents and not self._agents_history_loaded):
+            return False
+        if self._history_attempted_key == (self.task_id, self.state_version):
+            return time.monotonic() >= self._history_retry_after
+        return True
+
+    def ensure_agent_history(self, *, expected_task_id: str | None = None) -> bool:
+        tid = expected_task_id or self.task_id
+        if not tid or self._agents_history_loaded:
+            return False
+        service = self.terminal._service()
+        agents_fn = getattr(service, 'agents', None)
+        if not callable(agents_fn) or not supports_kwarg(agents_fn, 'include_history'):
+            self._agents_history_loaded = True
+            return False
+        pre_gen = self._conversation_generation
+        pre_state_ver = self.state_version
+        pre_state_obj = self.state
+        store = getattr(service, '_store', None)
+        use_scope = store is not None and getattr(store, '_repo', None) is not None
+        cm = store_read_scope(store, tid) if use_scope else contextlib.nullcontext()
+        try:
+            with cm:
+                ver_before = self._task_version_for(service, tid)
+                agents = agents_fn(tid, include_history=True)
+                ver_after = self._task_version_for(service, tid)
+        except Exception:
+            self._history_attempted_key = (tid, pre_state_ver)
+            self._history_retry_after = time.monotonic() + 1.0
+            raise
+        with self._io_lock:
+            if self._conversation_generation != pre_gen or self.task_id != tid or self._agents_history_loaded:
+                return False
+            if ver_before != ver_after:
+                return False
+            cur_ver = self._task_version_for(service, tid)
+            if cur_ver is not None and ver_after != cur_ver:
+                return False
+            if (
+                self._last_task_version is not None
+                and self._last_task_version_id == tid
+                and (ver_after is None or ver_after < self._last_task_version)
+            ):
+                return False
+            if self.state_version != pre_state_ver or self.state is not pre_state_obj:
+                return False
+            if cur_ver is not None and (self._last_task_version != cur_ver or self._last_task_version_id != tid):
+                snap = self._fetch_research_snapshot(service, tid, include_history=True)
+                self._apply_research_snapshot_locked(snap, service=service)
+                self._deferred_task_poll = False
+                self._last_research_poll_at = time.monotonic()
+                self.state_version += 1
+                self.poll_version += 1
+                return True
+            self.agents = agents
+            if isinstance(self.state, dict):
+                self.state = {
+                    **self.state,
+                    'research_members': agents,
+                    'research_handoffs': research_handoffs(agents, self.state),
+                }
+            self._agents_history_loaded = True
+            self.state_version += 1
+            self.poll_version += 1
+            return True
+
+    def _poll_research(self, service, *, skip_stream=False, prefetched=None, include_history: bool = True) -> bool:
         worker_finished = False
         if self.worker is not None and self.done.is_set():
             self.worker.join()
+            if self._has_pending_settlement_artifacts(service, self.run_task_id):
+                self._settlement_reconcile_needed = True
+                if self._settlement_reconcile_started_at <= 0.0:
+                    self._settlement_reconcile_started_at = time.monotonic()
+                if self._settlement_reconcile_next_at <= 0.0:
+                    self._settlement_reconcile_next_at = time.monotonic() + 0.25
+            self._pending_run_finish = {
+                'task_id': self.run_task_id,
+                'conversation_id': self.run_conversation_id,
+                'run_error': self.run_error,
+                'dispatch_error': self.run_dispatch_error,
+                'run_settlement_pending': self.run_settlement_pending,
+                'submission_id': f'summary-{uuid4()}',
+                'snapshot_saved': False,
+                'snapshot_suffix': '',
+                'cached_summary': None,
+                'started_at': time.monotonic(),
+                'attempts': 0,
+            }
             self.worker = None
-            self._finished(service)
+            if not self._settlement_reconcile_needed and not self.force_detached_exit:
+                self._flush_pending_run_finish(service)
             worker_finished = True
+            prefetched = None
+        elif (
+            not self._settlement_reconcile_needed
+            and self._pending_run_finish is not None
+            and time.monotonic() >= self._pending_run_finish_next_at
+        ):
+            if self._flush_pending_run_finish(service):
+                worker_finished = True
+                prefetched = None
         current_version = self._task_version(service)
         unchanged = (
             not worker_finished
@@ -910,25 +1719,32 @@ class ChatController:
             and self.state.get('task_id') == self.task_id
             and self._last_task_version_id == self.task_id
             and current_version == self._last_task_version
+            and (not include_history or self._agents_history_loaded)
         )
         if not unchanged:
-            state = service.status(self.task_id)
-            if hasattr(service, 'progress'):
-                state['progress'] = service.progress(self.task_id)
-            agents = service.agents(self.task_id)
-            state['research_members'] = agents
-            state['research_handoffs'] = research_handoffs(agents, state)
-            self.agents = agents
-            self.state = state
-            self._note_status_change()
-            self._refresh_zero_days(service, state)
-            project_leader_inputs(self.transcript, state.get('leader_inputs', ()), time.time())
-            if current_version is not None:
-                self._last_task_version = current_version
-                self._last_task_version_id = self.task_id
-            elif isinstance(state, dict) and 'task_version' in state:
-                self._last_task_version = state['task_version']
-                self._last_task_version_id = self.task_id
+            prefetch_ok = False
+            if (
+                isinstance(prefetched, dict)
+                and prefetched.get('task_id') == self.task_id
+                and (not include_history or bool(prefetched.get('history_loaded')))
+            ):
+                if current_version is not None or self._last_task_version is not None:
+                    prefetch_ok = (
+                        current_version is not None
+                        and prefetched.get('task_version') == current_version
+                        and (
+                            self._last_task_version is None
+                            or self._last_task_version_id != self.task_id
+                            or current_version >= self._last_task_version
+                        )
+                    )
+                else:
+                    prefetch_ok = prefetched.get('pre_state_version') == self.state_version
+            if prefetch_ok:
+                snap = prefetched
+            else:
+                snap = self._fetch_research_snapshot(service, self.task_id, include_history=include_history)
+            self._apply_research_snapshot_locked(snap, service=service)
         if not skip_stream:
             self._stream(service)
         if worker_finished:
@@ -956,28 +1772,45 @@ class ChatController:
         self.transcript.ingest_frames(result['events'])
         self.cursors = result['cursors']
 
-    def _messages(self, service) -> bool:
-        prev_sig = self._last_conv_sig
-        self.conversation = service.open_conversation(self.conversation['conversation_id'])
-        msgs = self.conversation.get('messages') or ()
-        cur_sig = (
-            self.conversation.get('conversation_id'),
-            self.conversation.get('task_id'),
-            self.conversation.get('pending_reply'),
-            self.conversation.get('active_turn_id'),
+    @staticmethod
+    def _conversation_sig(conv: dict | None) -> tuple | None:
+        if not isinstance(conv, dict):
+            return None
+        msgs = conv.get('messages') or ()
+        return (
+            conv.get('conversation_id'),
+            conv.get('task_id'),
+            conv.get('pending_reply'),
+            conv.get('active_turn_id'),
+            conv.get('active_turn_owner_id'),
+            conv.get('response_status'),
             len(msgs),
             tuple(
                 (
                     m.get('message_id'),
-                    m.get('reply_status'),
-                    m.get('action_status'),
-                    m.get('queue_action'),
                     m.get('status'),
+                    m.get('routing_state'),
+                    m.get('reply_status'),
+                    m.get('reply_error'),
+                    m.get('reason'),
+                    m.get('action_status'),
+                    m.get('action_reason'),
+                    m.get('queue_action'),
+                    m.get('replacement_message_id'),
+                    m.get('dialogue_turn_id'),
+                    len(str(m.get('text') or '')),
+                    hash(str(m.get('text') or '')),
                 )
-                for m in msgs[-8:]
+                for m in msgs
                 if isinstance(m, dict)
             ),
         )
+
+    def _messages(self, service) -> bool:
+        prev_sig = self._last_conv_sig
+        self.conversation = service.open_conversation(self.conversation['conversation_id'])
+        msgs = self.conversation.get('messages') or ()
+        cur_sig = self._conversation_sig(self.conversation)
         self._last_conv_sig = cur_sig
         for message in msgs:
             self.transcript.message(message)
@@ -986,11 +1819,28 @@ class ChatController:
         project_leader_inputs(self.transcript, self.state.get('leader_inputs', ()), time.time())
         return cur_sig != prev_sig
 
-    def _finished(self, service):
-        report = service.report(self.run_task_id)
+    def _build_run_finish_summary(self, service, ctx: dict) -> str:
+        from plumb.contracts.card_copy import translate_system_text
+
+        task_id = ctx['task_id']
+        if supports_kwarg(service.report, 'materialize_packages'):
+            report = service.report(task_id, materialize_packages=False)
+        else:
+            report = service.report(task_id)
         summary = conversation_reply(report)
-        if self.run_error:
-            summary += tr('\n\n执行失败：', '\n\nExecution failed: ') + self.run_error
+        run_err = ctx.get('dispatch_error') or ctx.get('run_error')
+        if run_err:
+            clean_err = translate_system_text(run_err)
+            if ctx.get('run_settlement_pending') and not ctx.get('dispatch_error'):
+                summary += tr(
+                    '\n\n调度回执待落库：本轮任务执行已退出，但调度终态回执写入遇到本地状态库写锁繁忙'
+                    '（后续锁释放或执行 /continue 时将自动补齐回执，不会重复执行已退出的轮次）：',
+                    '\n\nDispatch receipt pending: task run exited, but final scheduler receipt write '
+                    'hit a busy local DB lock (it will finalize automatically once the lock clears '
+                    'or on /continue without re-running): ',
+                ) + clean_err
+            else:
+                summary += tr('\n\n执行失败：', '\n\nExecution failed: ') + clean_err
         if report['status'] in ('pausing', 'cancelling'):
             summary += tr(
                 '\n\n输入 /continue 可重新核对远端执行清理回执，确认后继续推进剩余闭环；'
@@ -998,13 +1848,110 @@ class ChatController:
                 '\n\nRun /continue to reconcile remote cleanup receipts and resume; '
                 'tasks terminated with /stop require /new.',
             )
+        if not ctx.get('snapshot_saved'):
+            try:
+                path = _save_report(report, task_id, Path(self.terminal.args.workspace) / 'terminal-reports')
+                ctx['snapshot_suffix'] = tr(
+                    f'\n\n[任务运行快照 JSON]({path})',
+                    f'\n\n[Task Run Snapshot JSON]({path})',
+                )
+            except OSError as error:
+                clean_snap_err = translate_system_text(str(error))
+                ctx['snapshot_suffix'] = tr(
+                    f'\n\n运行快照保存失败：{clean_snap_err}',
+                    f'\n\nFailed to save run snapshot: {clean_snap_err}',
+                )
+            ctx['snapshot_saved'] = True
+        summary += ctx.get('snapshot_suffix') or ''
+        return summary
+
+    def _project_local_unpersisted_summary(self, ctx: dict, summary: str | None) -> None:
+        if not (isinstance(summary, str) and summary.strip()):
+            return
+        if self.conversation is None or self.conversation.get('conversation_id') != ctx.get('conversation_id'):
+            return
+        last_ts = max((e.created_at or 0.0 for e in self.transcript.entries.values()), default=0.0)
+        self.transcript.message({
+            'message_id': f"local-{ctx['submission_id']}",
+            'conversation_id': ctx['conversation_id'],
+            'task_id': ctx['task_id'],
+            'agent_id': None,
+            'role': 'assistant',
+            'kind': 'summary',
+            'text': summary,
+            'status': 'local_only',
+            'created_at': max(time.time(), last_ts),
+        })
+
+    def _flush_pending_run_finish(self, service) -> bool:
+        from plumb.contracts.card_copy import translate_system_text
+        from plumb.persistence.write_gate import is_transient_storage_busy
+
+        ctx = self._pending_run_finish
+        if ctx is None:
+            return False
+        summary = ctx.get('cached_summary')
+        started_at = ctx.setdefault('started_at', time.monotonic())
         try:
-            path = _save_report(report, self.run_task_id, Path(self.terminal.args.workspace) / 'terminal-reports')
-            summary += tr(f'\n\n[任务运行快照 JSON]({path})', f'\n\n[Task Run Snapshot JSON]({path})')
-        except OSError as error:
-            summary += tr(f'\n\n运行快照保存失败：{error}', f'\n\nFailed to save run snapshot: {error}')
-        reply = service.record_reply(self.run_conversation_id, summary, kind='summary', task_id=self.run_task_id)
-        self.transcript.message(reply)
+            if not summary:
+                summary = self._build_run_finish_summary(service, ctx)
+                ctx['cached_summary'] = summary
+            if supports_kwarg(service.record_reply, 'submission_id'):
+                reply = service.record_reply(
+                    ctx['conversation_id'],
+                    summary,
+                    kind='summary',
+                    task_id=ctx['task_id'],
+                    submission_id=ctx['submission_id'],
+                )
+            else:
+                reply = service.record_reply(
+                    ctx['conversation_id'],
+                    summary,
+                    kind='summary',
+                    task_id=ctx['task_id'],
+                )
+        except Exception as error:
+            max_wait_s = 15.0 if self._oneshot_cli_mode else 60.0
+            if is_transient_storage_busy(error) and (time.monotonic() - started_at) < max_wait_s:
+                attempts = int(ctx.get('attempts') or 0) + 1
+                ctx['attempts'] = attempts
+                backoff = min(1.0, 0.25 * (2 ** min(attempts - 1, 2)))
+                self._pending_run_finish_next_at = time.monotonic() + backoff
+                return False
+            self._pending_run_finish = None
+            self._pending_run_finish_next_at = 0.0
+            err_str = str(error) or type(error).__name__
+            self.summary_persist_error = err_str
+            if not self.run_error:
+                self.run_error = err_str
+            self._project_local_unpersisted_summary(ctx, summary)
+            clean_err = translate_system_text(err_str)
+            self.notice(tr(f'运行摘要保存失败：{clean_err}', f'Failed to record run summary: {clean_err}'))
+            return False
+        self._pending_run_finish = None
+        self._pending_run_finish_next_at = 0.0
+        if self.conversation is not None and self.conversation.get('conversation_id') == ctx['conversation_id']:
+            self.transcript.message(reply)
+        return True
+
+    def _finished(self, service):
+        if self._pending_run_finish is None:
+            self._pending_run_finish = {
+                'task_id': self.run_task_id,
+                'conversation_id': self.run_conversation_id,
+                'run_error': self.run_error,
+                'dispatch_error': self.run_dispatch_error,
+                'run_settlement_pending': self.run_settlement_pending,
+                'submission_id': f'summary-{uuid4()}',
+                'snapshot_saved': False,
+                'snapshot_suffix': '',
+                'cached_summary': None,
+                'started_at': time.monotonic(),
+                'attempts': 0,
+            }
+        if not self._settlement_reconcile_needed:
+            self._flush_pending_run_finish(service)
 
     def _open(self, view, *, historical_resume: bool = False):
         with self._io_lock:
@@ -1016,8 +1963,31 @@ class ChatController:
             self._last_conv_sig = None
             self.state_version += 1
             self._unhydrated_agent_sessions = {}
+            self._hydration_cursors = {}
+            self._hydrate_retry_after = 0.0
             self._cached_pending_cards = ()
             self._pending_cards_cache_key = None
+            self._cards_failed_key = None
+            self._cards_fail_streak = 0
+            self._cards_retry_after = 0.0
+            self._pending_cards_retry_needed = False
+            self._cards_expiry_at = None
+            self._cards_clock_fn = time.time
+            self._dismissed_recovery_cards.clear()
+            self._agents_history_loaded = True
+            self._history_attempted_key = None
+            self._history_retry_after = 0.0
+            self._deferred_task_poll = False
+            self._last_research_poll_at = 0.0
+            self._pending_settlement_owner = None
+            self._settlement_reconcile_needed = False
+            self._settlement_reconcile_next_at = 0.0
+            self._settlement_reconcile_started_at = 0.0
+            self._settlement_reconcile_attempts = 0
+            self._settlement_reconcile_aborted_task_id = None
+            self.run_settlement_pending = False
+            self.run_dispatch_error = None
+            self.summary_persist_error = None
             self.state, self.agents, self.agent_id = {}, [], None
             self._last_task_version, self._last_task_version_id = None, None
             self._cached_zero_days = []
@@ -1070,6 +2040,7 @@ class ChatController:
                 self._poll_research(service)
             self.dialogue.poll(service)
             self._launch_requested()
+            self._last_conv_sig = self._conversation_sig(self.conversation)
             repo = getattr(getattr(service, '_store', None), '_repo', None)
             ver_fn = getattr(repo, 'task_version', None)
             if callable(ver_fn):
@@ -1149,34 +2120,70 @@ class ChatController:
             current_task_id = self.task_id
             generation = self._conversation_generation
             service = self.terminal._service()
+            undrained: set[str] = set()
+            scan_status: dict = {'dir_ok': True, 'seen_sids': set()}
+            req_cursors = {
+                sid: self._hydration_cursors[sid]
+                for sid in target_sids
+                if sid in self._hydration_cursors
+            } or None
             try:
-                if supports_kwarg(service.stream, 'only_session_ids'):
-                    result = service.stream(current_task_id, cursors=None, only_session_ids=target_sids)
+                if supports_kwarg(service.stream, '_scan_status_out') and supports_kwarg(service.stream, '_undrained_out'):
+                    result = service.stream(
+                        current_task_id,
+                        cursors=req_cursors,
+                        only_session_ids=target_sids,
+                        _undrained_out=undrained,
+                        _scan_status_out=scan_status,
+                    )
+                elif supports_kwarg(service.stream, '_undrained_out'):
+                    result = service.stream(
+                        current_task_id,
+                        cursors=req_cursors,
+                        only_session_ids=target_sids,
+                        _undrained_out=undrained,
+                    )
+                elif supports_kwarg(service.stream, 'only_session_ids'):
+                    result = service.stream(current_task_id, cursors=req_cursors, only_session_ids=target_sids)
                 else:
-                    result = service.stream(current_task_id, cursors=None)
+                    result = service.stream(current_task_id, cursors=req_cursors)
             except Exception:
+                self._hydrate_retry_after = time.monotonic() + 1.0
                 return False
             if self._conversation_generation != generation or self.task_id != current_task_id:
                 return False
             self.transcript.ingest_frames(result.get('events') or ())
-            for sid, seq in (result.get('cursors') or {}).items():
+            new_cursors = result.get('cursors') or {}
+            for sid, seq in new_cursors.items():
                 if seq > self.cursors.get(sid, 0):
                     self.cursors[sid] = seq
-            if agent_id is None:
-                for aid in list(self._unhydrated_agent_sessions):
-                    rem = self._unhydrated_agent_sessions[aid] - target_sids
-                    if rem:
-                        self._unhydrated_agent_sessions[aid] = rem
-                    else:
-                        self._unhydrated_agent_sessions.pop(aid, None)
+            dir_ok = bool(scan_status.get('dir_ok', True))
+            drained_sids = (target_sids - undrained) if dir_ok else set()
+            for sid in target_sids - drained_sids:
+                if sid in new_cursors and new_cursors[sid] > self._hydration_cursors.get(sid, 0):
+                    self._hydration_cursors[sid] = new_cursors[sid]
+            for sid in drained_sids:
+                self._hydration_cursors.pop(sid, None)
+            if drained_sids == target_sids:
+                self._hydrate_retry_after = 0.0
             else:
-                rem = self._unhydrated_agent_sessions.get(agent_id, set()) - target_sids
-                if rem:
-                    self._unhydrated_agent_sessions[agent_id] = rem
+                self._hydrate_retry_after = time.monotonic() + 1.0
+            if drained_sids:
+                if agent_id is None:
+                    for aid in list(self._unhydrated_agent_sessions):
+                        rem = self._unhydrated_agent_sessions[aid] - drained_sids
+                        if rem:
+                            self._unhydrated_agent_sessions[aid] = rem
+                        else:
+                            self._unhydrated_agent_sessions.pop(aid, None)
                 else:
-                    self._unhydrated_agent_sessions.pop(agent_id, None)
+                    rem = self._unhydrated_agent_sessions.get(agent_id, set()) - drained_sids
+                    if rem:
+                        self._unhydrated_agent_sessions[agent_id] = rem
+                    else:
+                        self._unhydrated_agent_sessions.pop(agent_id, None)
             self.poll_version += 1
-            return True
+            return bool(drained_sids)
 
     def _idle_for_switch(self):
         if self.dialogue.working:
@@ -1217,6 +2224,7 @@ class ChatController:
             self._open(service.open_conversation(identifier), historical_resume=True)
 
     def interrupt(self, *, source='keyboard_interrupt'):
+        self._pending_settlement_owner = None
         if self.exiting:
             return
         if self.ctrl_c_armed:
@@ -1318,11 +2326,13 @@ class ChatController:
     def pause(self, *, source='command_pause', error_type=None):
         with self._io_lock:
             self.interrupted = True
+            self._pending_settlement_owner = None
             if not self.task_id:
                 self.notice(tr('当前没有正在执行的研究。', 'No research task is currently running.'))
                 return
-            self._last_task_version = None
-            self.state = self.terminal._service().pause(self.task_id, source=source, error_type=error_type)
+            self._merge_partial_state_locked(
+                self.terminal._service().pause(self.task_id, source=source, error_type=error_type),
+            )
             self.state_version += 1
             from plumb.contracts.card_copy import translate_system_text
 
@@ -1346,8 +2356,8 @@ class ChatController:
             if not self.task_id:
                 raise ValueError(tr('当前会话尚未创建研究任务。', 'No research task has been created for this conversation yet.'))
             self.interrupted = True
-            self._last_task_version = None
-            self.state = self.terminal._service().stop(self.task_id)
+            self._pending_settlement_owner = None
+            self._merge_partial_state_locked(self.terminal._service().stop(self.task_id))
             self.state_version += 1
             self.notice(tr(
                 '已请求终止任务。此任务的授权将停止，后续研究请创建新任务。',
@@ -1360,28 +2370,55 @@ class ChatController:
             if not self.task_id:
                 raise ValueError(tr('当前会话尚未创建研究任务。', 'No research task has been created for this conversation yet.'))
             self._last_task_version = None
-            if self.working:
-                self.state = self.terminal._service().status(self.task_id)
-                if (self.state.get('planning') or {}).get('state') != 'blocked':
-                    raise ValueError(tr(
-                        '当前研究仍在执行；补充消息会进入当前会话。',
-                        'Research is already running; additional messages will be queued into this conversation.',
+            try:
+                if self.working:
+                    self._merge_partial_state_locked(self.terminal._service().status(self.task_id))
+                    if (self.state.get('planning') or {}).get('state') != 'blocked':
+                        raise ValueError(tr(
+                            '当前研究仍在执行；补充消息会进入当前会话。',
+                            'Research is already running; additional messages will be queued into this conversation.',
+                        ))
+                    self._merge_partial_state_locked(
+                        self.terminal._service().continue_conversation(self.conversation['conversation_id']),
+                    )
+                    self.state_version += 1
+                    self.notice(tr(
+                        '已请求重新规划；现有专家继续执行，仍由当前协调器处理。',
+                        'Replanning requested; active specialists continue under the current conductor.',
                     ))
-                self.state = self.terminal._service().continue_conversation(self.conversation['conversation_id'])
+                    return
+                service = self.terminal._service()
+                self._merge_partial_state_locked(service.continue_conversation(self.conversation['conversation_id']))
+                self._settlement_reconcile_aborted_task_id = None
+                self._dismissed_recovery_cards.clear()
                 self.state_version += 1
-                self.notice(tr(
-                    '已请求重新规划；现有专家继续执行，仍由当前协调器处理。',
-                    'Replanning requested; active specialists continue under the current conductor.',
-                ))
+                if not self._finish_continued_settlement_locked(service):
+                    return
+                if self.state.get('status') == 'running':
+                    self._launch()
+                    self.notice(tr(
+                        '已恢复研究执行，正在继续剩余工单…',
+                        'Resumed research execution; continuing remaining work orders…',
+                    ))
+                elif self.state.get('status') == 'completed':
+                    self.notice(tr(
+                        '待落库收尾回执已补齐确认：本轮研究已全部完结，无需重复调度。',
+                        'Pending finalization receipts reconciled: research is already completed; no re-dispatch needed.',
+                    ))
+                else:
+                    self.notice(tr(
+                        f'已核对收尾回执（当前任务状态：{self.state.get("status")}）。',
+                        f'Reconciled finalization receipts (current task status: {self.state.get("status")}).',
+                    ))
+            finally:
+                self.poll_version += 1
                 self._bump_cards_locked()
-                return
-            self.state = self.terminal._service().continue_conversation(self.conversation['conversation_id'])
-            self.state_version += 1
-            self._launch()
-            self._bump_cards_locked()
 
     def exit(self, *, source='command_exit', error_type=None):
+        from plumb.persistence.write_gate import is_transient_storage_busy
+
         self._exit_cleanup_inflight = True
+        self._pending_settlement_owner = None
         try:
             with self._io_lock:
                 if self.exiting:
@@ -1389,12 +2426,28 @@ class ChatController:
                 self.exiting = True
                 self.state_version += 1
                 self.poll_version += 1
-                self.dialogue.cancel_owned(self.terminal._service())
+                try:
+                    self.dialogue.cancel_owned(self.terminal._service())
+                except Exception as error:
+                    self.detach_persist_confirmed = False
+                    self.detach_persist_error = str(error)
+                    self.detach_persist_permanent = not is_transient_storage_busy(error)
+                    if not self.working and not self.dialogue.working:
+                        self.force_detached_exit = True
+                    self._bump_cards_locked()
+                    return
                 if self.state.get('status') in ('pausing', 'cancelling'):
                     self._bump_cards_locked()
                     return
                 if self.task_id and (self.working or self.state.get('status') not in _SETTLED):
-                    self.pause(source=source, error_type=error_type)
+                    try:
+                        self.pause(source=source, error_type=error_type)
+                    except Exception as error:
+                        self.detach_persist_confirmed = False
+                        self.detach_persist_error = str(error)
+                        self.detach_persist_permanent = not is_transient_storage_busy(error)
+                        if not self.working and not self.dialogue.working:
+                            self.force_detached_exit = True
                 self._bump_cards_locked()
         finally:
             self._exit_cleanup_inflight = False
@@ -1459,6 +2512,7 @@ class ChatController:
             '/pause': lambda: self.pause(source='command_pause'),
             '/trace': lambda: self.open_trace_or_print(argument),
             '/status': lambda: self.status_notice(),
+            '/doctor': lambda: self.doctor_notice(),
             '/help': lambda: self.open_help(),
             '/onboard': lambda: self.open_onboard(),
             '/lang': lambda: self.switch_language(argument),
@@ -1512,8 +2566,14 @@ class ChatController:
             self.notice(tr('当前会话尚未创建研究任务；直接输入研究目标或使用 /goal 启动。',
                            'No active research task yet; type a request or use /goal to start.'))
             return
-        self.state = self.terminal._service().status(self.task_id)
+        with self._io_lock:
+            self._merge_partial_state_locked(self.terminal._service().status(self.task_id))
+            self.state_version += 1
         self.notice(status_text(self.state))
+
+    def doctor_notice(self):
+        payload = self.terminal._service().doctor()
+        self.notice(format_doctor_notice(payload))
 
     def _hot_reload_runtime_if_idle(self, ws: Path, *, require_secret: bool = True) -> None:
         """Validate & hot-reload plumb.json into the live terminal/process when idle."""
@@ -1562,6 +2622,7 @@ class ChatController:
             self._refresh_onboarding_cache()
             self._hot_reload_runtime_if_idle(ws, require_secret=spec.keyless)
             self.state_version += 1
+            self._bump_cards_locked()
             return dict(self._last_onboard_endpoint)
 
     def probe_onboard_connectivity(
@@ -1584,6 +2645,7 @@ class ChatController:
             if not val:
                 self._refresh_onboarding_cache()
                 self.state_version += 1
+                self._bump_cards_locked()
                 self.notice(finalize_onboard_scope_notice(
                     kind='empty', keyless=keyless, verification_state=verification_state, api_key_env=key_var,
                 ))
@@ -1594,6 +2656,7 @@ class ChatController:
                 self._refresh_onboarding_cache()
                 self._hot_reload_runtime_if_idle(ws, require_secret=False)
                 self.state_version += 1
+                self._bump_cards_locked()
                 dir_suffix = f':{prod_dir}' if prod_dir else ''
                 self.notice(finalize_onboard_scope_notice(
                     kind='docker',
@@ -1608,6 +2671,7 @@ class ChatController:
                 self._refresh_onboarding_cache()
                 self._hot_reload_runtime_if_idle(ws, require_secret=False)
                 self.state_version += 1
+                self._bump_cards_locked()
                 self.notice(finalize_onboard_scope_notice(
                     kind='ssh',
                     keyless=keyless,

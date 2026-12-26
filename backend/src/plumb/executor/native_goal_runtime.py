@@ -94,9 +94,27 @@ class NativeGoalRuntime(_Runtime):
         if (request.role != 'expert' or request.tool_profile != 'structured'
                 or request.output_schema is None
                 or 'subagents' in request.capability_request.features.required):
-            raise CodexError('Native goals require an explicit structured author expert.')
+            raise CodexError(
+                'Native goals require an explicit structured author expert.',
+                diagnostics={
+                    'phase': 'pre_start',
+                    'process_started': False,
+                    'turn_start_attempted': False,
+                    'retryable_startup': False,
+                    'error_kind': 'executor_config_invalid',
+                },
+            )
         if not isinstance(self.objective, str) or not self.objective.strip() or len(self.objective) > 4000:
-            raise CodexError('Native goal objective must contain 1–4000 characters.')
+            raise CodexError(
+                'Native goal objective must contain 1–4000 characters.',
+                diagnostics={
+                    'phase': 'pre_start',
+                    'process_started': False,
+                    'turn_start_attempted': False,
+                    'retryable_startup': False,
+                    'error_kind': 'executor_config_invalid',
+                },
+            )
         self.resume_binding = request.native_goal_resume
         self.previous_thread_id = request.thread_id
         if self.resume_binding:
@@ -154,7 +172,16 @@ class NativeGoalRuntime(_Runtime):
                 or goal.get('objective') != self.objective
                 or not compatible_tool_contracts(binding.get('tool_contract'), current)
                 or not compatible_tool_contracts(request.prior_tool_contract, current)):
-            raise CodexError('Native goal resume requires the same confirmed paused goal and tool contract.')
+            raise CodexError(
+                'Native goal resume requires the same confirmed paused goal and tool contract.',
+                diagnostics={
+                    'phase': 'pre_start',
+                    'process_started': False,
+                    'turn_start_attempted': False,
+                    'retryable_startup': False,
+                    'error_kind': 'executor_config_invalid',
+                },
+            )
 
     def _execute(self, prompt):
         self._thread()
@@ -238,9 +265,12 @@ class NativeGoalRuntime(_Runtime):
             args_canon = str(arguments)
         if command_failed:
             err_detail = str(body.get('code') or body.get('error') or body.get('stderr') or status or exit_code)[:160]
-            err_sig = (str(tool_name or ''), err_detail)
-            repeated_error = err_sig in self._seen_error_signatures
-            self._seen_error_signatures.add(err_sig)
+            if body.get('code') == 'repository_busy':
+                repeated_error = False
+            else:
+                err_sig = (str(tool_name or ''), err_detail)
+                repeated_error = err_sig in self._seen_error_signatures
+                self._seen_error_signatures.add(err_sig)
             self._turn_tool_outcomes.setdefault(turn_id, []).append({
                 'tool': str(tool_name or ''),
                 'success': False,

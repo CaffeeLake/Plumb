@@ -44,6 +44,15 @@ def reconcile_dialogue_runtime(service, conversation_id):
                     or _interrupted_clean_result(service._evidence, runtime, receipts)
                 )
                 if result:
+                    if (result.get('diagnostics') or {}).get('error_kind') != 'context_window_exceeded':
+                        from plumb.persistence.dialogue_runtime import replay_dialogue_thread_bindings
+
+                        replay_dialogue_thread_bindings(
+                            service._store,
+                            getattr(service, '_evidence', None),
+                            runtime,
+                            final_thread_id=result.get('thread_id'),
+                        )
                     settle_runtime(service, runtime, result)
                     _release_failed_turn(service, turn['turn_id'])
         except RuntimeBusy:
@@ -51,34 +60,50 @@ def reconcile_dialogue_runtime(service, conversation_id):
     _reconcile_unstarted_claimed_turns(service, conversation_id)
 
 
+def _is_unstarted_turn_needing_release(turn: dict) -> bool:
+    st = turn.get('status')
+    return st == 'claimed' or (st == 'failed' and turn.get('cleanup_confirmed') is False)
+
+
 def _reconcile_unstarted_claimed_turns(service, conversation_id):
-    """Settle turns left in 'claimed' with no runtime record after a coordinator crash."""
+    """Settle turns left without a runtime record after a pre-launch interrupt or busy lock."""
     reason = '对话协调器在执行启动前中断，本轮未启动；可明确重试原消息。'
+    ev = getattr(service, '_evidence', None)
     for turn in conversation_turns(service._store, conversation_id):
-        if turn.get('status') != 'claimed':
+        if not _is_unstarted_turn_needing_release(turn):
             continue
         if service._store._repo.load(RUNTIMES, turn['turn_id']) is not None:
             continue
+        if ev is not None and callable(getattr(ev, 'conversation_path', None)):
+            try:
+                turn_dir = ev.conversation_path(conversation_id, turn['turn_id']).parent
+                if turn_dir.is_dir() and any(turn_dir.glob(f"{turn['turn_id']}-process-*.blob")):
+                    continue
+            except Exception:
+                continue
         with service._store.transaction() as store:
             fresh_turn = store._repo.load(TURNS, turn['turn_id'])
-            if fresh_turn is None or fresh_turn[0].get('status') != 'claimed':
+            if fresh_turn is None or not _is_unstarted_turn_needing_release(fresh_turn[0]):
                 continue
             if store._repo.load(RUNTIMES, turn['turn_id']) is not None:
                 continue
             now = service._kernel._clock.now()
+            was_claimed = fresh_turn[0].get('status') == 'claimed'
+            err_msg = reason if was_claimed else (fresh_turn[0].get('error') or reason)
             change_turn(store, turn['turn_id'], now, status='failed', cleanup_confirmed=True,
-                        error=reason)
-            for msg_id in fresh_turn[0].get('message_ids', ()):
-                loaded_msg = store._repo.load(MESSAGES, msg_id)
-                if loaded_msg is None or loaded_msg[0].get('routing_state') == 'dismissed':
-                    continue
-                store._repo.save(MESSAGES, msg_id, {
-                    **loaded_msg[0],
-                    'routing_state': 'reply_failed',
-                    'reply_status': 'failed',
-                    'reply_error': reason,
-                    'reason': reason,
-                }, loaded_msg[1])
+                        error=err_msg)
+            if was_claimed:
+                for msg_id in fresh_turn[0].get('message_ids', ()):
+                    loaded_msg = store._repo.load(MESSAGES, msg_id)
+                    if loaded_msg is None or loaded_msg[0].get('routing_state') == 'dismissed':
+                        continue
+                    store._repo.save(MESSAGES, msg_id, {
+                        **loaded_msg[0],
+                        'routing_state': 'reply_failed',
+                        'reply_status': 'failed',
+                        'reply_error': reason,
+                        'reason': reason,
+                    }, loaded_msg[1])
 
 
 def _needs_recovery(runtime, turn):
@@ -98,13 +123,28 @@ def _dialogue_cleanup_receipt(evidence, runtime):
         except (FileNotFoundError, OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
 
+    finished_bodies = []
     for path in sorted(directory.glob(f'{turn_id}-process-finished*.blob')):
         body = _read_json(path.stem)
-        if isinstance(body, dict) and body.get('cleanup_confirmed') is True:
-            return {'cleanup_confirmed': True,
-                    'reason': 'Recorded dialogue execution receipt confirmed process cleanup.'}
+        if isinstance(body, dict):
+            finished_bodies.append(body)
+            if 'cleanup_confirmed' in body and body.get('cleanup_confirmed') is not True:
+                return {
+                    'cleanup_confirmed': False,
+                    'reason': 'Recorded dialogue finished receipt reported unconfirmed process cleanup.',
+                }
 
     result = _read_json(f'{turn_id}-process-result')
+    if isinstance(result, dict) and 'cleanup_confirmed' in result and result.get('cleanup_confirmed') is not True:
+        return {
+            'cleanup_confirmed': False,
+            'reason': 'Recorded dialogue result receipt reported unconfirmed cleanup.',
+        }
+
+    if any(body.get('cleanup_confirmed') is True for body in finished_bodies):
+        return {'cleanup_confirmed': True,
+                'reason': 'Recorded dialogue execution receipt confirmed process cleanup.'}
+
     if isinstance(result, dict) and result.get('cleanup_confirmed') is True:
         return {'cleanup_confirmed': True,
                 'reason': 'Recorded dialogue result receipt confirmed process cleanup.'}
@@ -170,7 +210,10 @@ def _interrupted_clean_result(evidence, runtime, receipts):
 
 
 def _confirm_settled_cleanup(service, runtime):
+    from plumb.persistence.dialogue_runtime import replay_dialogue_thread_bindings
+
     with service._store.transaction() as store:
+        replay_dialogue_thread_bindings(store, getattr(service, '_evidence', None), runtime)
         body, revision = store._repo.load(RUNTIMES, runtime['turn_id'])
         prior_result = dict(body.get('result') or {})
         prior_result['cleanup_confirmed'] = True

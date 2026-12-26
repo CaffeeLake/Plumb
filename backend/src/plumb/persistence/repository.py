@@ -1,15 +1,4 @@
-"""SQLite repository with optimistic revision CAS (docs/01 §3; docs/06 §4 P0).
-
-The persistence seam the kernel builds on: resumable records guarded by optimistic
-concurrency. Every record carries a ``revision``; ``save`` is a compare-and-swap against the
-revision the caller last read. A stale expected-revision means someone else advanced the
-record first — we raise ``RevisionConflict`` so the caller reloads and retries, instead of
-clobbering their write. This is the "revision CAS" behavior the old code encoded; P0 needs
-only a generic ``(collection, id)`` store, not the kernel's eight tables (those are P1).
-
-``BEGIN IMMEDIATE`` takes the write lock up front so the read-check-write is one
-serialized step; WAL lets readers proceed meanwhile.
-"""
+"""SQLite repository with optimistic revision CAS and bounded dual-budget writer admission."""
 
 import json
 import os
@@ -21,20 +10,18 @@ from threading import Lock, local
 from pathlib import Path
 
 from plumb.persistence.repository_schema import (
-    _CAUSAL_COLLECTIONS,
-    _CROSS_TASK_COLLECTIONS_SQL,
-    _CURRENT_SCHEMA_REV,
-    _PK_TASK_COLLECTIONS_SQL,
-    _REQUIRED_TRIGGERS,
-    _SCHEMA,
-    _sql_tid_expr,
-    apply_schema_migration,
-    assert_writable_schema_supported,
-    assert_write_version_current,
-    build_collection_query,
-    is_schema_current as _is_schema_current,
+    _CAUSAL_COLLECTIONS, _CROSS_TASK_COLLECTIONS_SQL, _CURRENT_SCHEMA_REV,
+    _PK_TASK_COLLECTIONS_SQL, _REQUIRED_TRIGGERS, _SCHEMA, _sql_tid_expr,
+    apply_schema_migration, assert_writable_schema_supported, assert_write_version_current,
+    build_causal_header_query, build_collection_query, is_schema_current as _is_schema_current,
+    record_sequence_key as _record_sequence_key, sort_causal_rows as _sort_causal_rows,
 )
-from plumb.persistence.write_gate import WRITE_WAIT_SECONDS, POLL_SECONDS, check_wait, writer_turn
+from plumb.persistence.write_gate import (
+    COMMIT_WAIT_SECONDS, WRITE_WAIT_SECONDS, commit_locked_sqlite as _commit_statement,
+    execute_locked_sqlite as _lock_statement, infer_caller_label,
+    is_sqlite_busy as _is_sqlite_busy, record_stage_timing, record_tx_completion,
+    set_writer_stage, writer_turn,
+)
 
 READ_WAIT_SECONDS = 5.0
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -57,48 +44,17 @@ def sqlite_health_status(version_info: tuple[int, int, int] | None = None) -> di
         )
     )
     return {
-        'version': v_str,
-        'version_info': list(v_info),
+        'version': v_str, 'version_info': list(v_info),
         'min_supported': '.'.join(map(str, MIN_SQLITE_VERSION)),
         'recommended': '.'.join(map(str, RECOMMENDED_SQLITE_VERSION)),
-        'meets_minimum': meets_min,
-        'meets_recommended': meets_rec,
+        'meets_minimum': meets_min, 'meets_recommended': meets_rec,
         'wal_reset_advisory': advisory,
+        'advisory_code': None if meets_rec else 'sqlite_below_recommended',
     }
 
 _LISTENERS_LOCK = Lock()
 _CHANGE_LISTENERS: dict[str, dict[int, object]] = {}
 _LISTENER_SEQ = 0
-
-
-def _record_sequence_key(record_id: str) -> tuple[str, int]:
-    prefix, _, suffix = record_id.rpartition('-')
-    return (prefix, int(suffix)) if suffix.isdigit() else (record_id, 0)
-
-
-def _sort_causal_rows(rows: list[tuple]) -> None:
-    """Sort ``(id, body, revision, created_seq, rowid)`` rows in strict commit causal order."""
-    if not rows:
-        return
-    if all(row[3] is not None for row in rows):
-        rows.sort(key=lambda row: (row[3], row[4], _record_sequence_key(row[0])))
-        return
-    prev_cseq = None
-    monotonic_with_rowid = True
-    for row in sorted(rows, key=lambda r: r[4]):
-        if row[3] is not None:
-            if prev_cseq is not None and row[3] < prev_cseq:
-                monotonic_with_rowid = False
-                break
-            prev_cseq = row[3]
-    if monotonic_with_rowid:
-        rows.sort(key=lambda row: (row[4], _record_sequence_key(row[0])))
-    else:
-        rows.sort(key=lambda row: (
-            row[3] if row[3] is not None else row[4],
-            row[4],
-            _record_sequence_key(row[0]),
-        ))
 
 
 class RevisionConflict(Exception):
@@ -126,13 +82,11 @@ def _safe_close_connection(conn: sqlite3.Connection) -> None:
 
 
 def _open_sqlite_connection(resolved_path: Path, *, read_only: bool, timeout_s: float) -> sqlite3.Connection:
+    wait_s = max(timeout_s, READ_WAIT_SECONDS)
     if read_only:
         conn = sqlite3.connect(
-            resolved_path.as_uri() + '?mode=ro',
-            uri=True,
-            isolation_level=None,
-            timeout=max(timeout_s, READ_WAIT_SECONDS),
-            check_same_thread=False,
+            resolved_path.as_uri() + '?mode=ro', uri=True,
+            isolation_level=None, timeout=wait_s, check_same_thread=False,
         )
         try:
             conn.execute('PRAGMA query_only=ON')
@@ -143,13 +97,7 @@ def _open_sqlite_connection(resolved_path: Path, *, read_only: bool, timeout_s: 
             _safe_close_connection(conn)
             raise
         return conn
-
-    conn = sqlite3.connect(
-        resolved_path,
-        isolation_level=None,
-        timeout=max(timeout_s, READ_WAIT_SECONDS),
-        check_same_thread=False,
-    )
+    conn = sqlite3.connect(resolved_path, isolation_level=None, timeout=wait_s, check_same_thread=False)
     try:
         conn.execute(f'PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}')
         conn.execute('PRAGMA temp_store=MEMORY')
@@ -362,10 +310,14 @@ def _bump_inproc_version(resolved_key: str, dirty_tasks: set[str]) -> None:
 
 class Repository:
     def __init__(self, path: Path):
+        from plumb.persistence.provider_cooldown import capture_repo_provider_baseline
+
         _require_supported_sqlite()
         self.path = Path(path)
         self._resolved_path = self.path.resolve()
         self._resolved_key = str(self._resolved_path)
+        self._has_created_seq = True
+        capture_repo_provider_baseline(self)
         self._pool = _ConnectionPool(self._resolved_path)
         self._finalizer = weakref.finalize(self, self._pool.close_all)
         try:
@@ -438,13 +390,7 @@ class Repository:
                 self._pool.release(entry, broken=broken)
 
     def _active_transaction(self):
-        """Return this thread's transaction for the same database, if one exists.
-
-        Domain helpers historically could be reached with either the transaction view or a
-        shared repository. When both point at the same SQLite file, re-entering
-        ``transaction`` must join that in-progress commit boundary rather than open a
-        second writer connection and deadlock against it.
-        """
+        """Return this thread's active transaction for the same database, if any."""
         transactions = getattr(_ACTIVE_TRANSACTIONS, 'stack', None)
         if not transactions:
             return None
@@ -456,48 +402,55 @@ class Repository:
         return None
 
     @contextmanager
-    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS):
-        """Yield a connection-bound view; readers on this repository remain independent.
-
-        Taking the write lock before reading lets stop and settlement agree on one
-        ordering. Saves through the yielded view join this transaction without committing it.
-        """
+    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS, label: str = ''):
+        """Yield a connection-bound view; admission and commit budgets stay strictly decoupled."""
         active = self._active_transaction()
         if active is not None:
             yield active
             return
-        deadline = time.monotonic() + timeout_s
-        with writer_turn(self.path, deadline, cancelled), self._connect(read_only=False, timeout_s=0) as db:
-            _lock_statement(db, 'BEGIN IMMEDIATE', deadline, cancelled)
-            transaction = _TransactionRepository(self.path, db)
-            stack = getattr(_ACTIVE_TRANSACTIONS, 'stack', None)
-            if stack is None:
-                stack = []
-                _ACTIVE_TRANSACTIONS.stack = stack
+        caller_label = infer_caller_label(label)
+        admission_deadline = time.monotonic() + timeout_s
+        committed, post_commit_callbacks = False, ()
+        with writer_turn(self.path, admission_deadline, cancelled, label=caller_label) as inproc_ms, \
+                self._connect(read_only=False, timeout_s=0) as db:
+            begin_ms = _begin_timed_write_tx(
+                self.path, db, admission_deadline, cancelled, caller_label, inproc_ms,
+            )
+            t_db_acquired = time.monotonic()
+            transaction = _TransactionRepository(
+                self.path, db, has_created_seq=bool(getattr(self, '_has_created_seq', True)), parent_repo=self,
+            )
+            stack = _ACTIVE_TRANSACTIONS.__dict__.setdefault('stack', [])
             stack.append(transaction)
-            committed = False
+            body_ms, commit_ms = 0.0, 0.0
             try:
                 assert_write_version_current(db)
                 yield transaction
-                _commit_statement(db, deadline, cancelled)
+                body_ms = max(0.0, (time.monotonic() - t_db_acquired) * 1000.0)
+                commit_ms = _commit_timed_write_tx(
+                    self.path, db, timeout_s, cancelled, caller_label, inproc_ms, begin_ms, body_ms,
+                )
                 committed = True
+                post_commit_callbacks = tuple(transaction._post_commit_callbacks.values())
             except BaseException:
+                if body_ms <= 0.0:
+                    body_ms = max(0.0, (time.monotonic() - t_db_acquired) * 1000.0)
                 if db.in_transaction:
                     db.rollback()
                 raise
             finally:
+                db_hold_ms = max(0.0, (time.monotonic() - t_db_acquired) * 1000.0)
+                record_stage_timing(self.path, tx_body_ms=body_ms, db_hold_ms=db_hold_ms, label=caller_label)
+                record_tx_completion(self.path, label=caller_label, inproc_wait_ms=inproc_ms,
+                                     begin_immediate_ms=begin_ms, tx_body_ms=body_ms, commit_ms=commit_ms)
                 stack.remove(transaction)
             if committed and transaction._dirty_any:
                 _bump_inproc_version(self._resolved_key, transaction._dirty_tasks)
+        if committed and post_commit_callbacks:
+            _run_post_commit_callbacks(post_commit_callbacks)
 
     def task_version(self, task_id: str | None = None) -> int:
-        """Return a durable SQLite-backed monotonic version counter across threads and processes.
-
-        Maintained atomically inside SQLite by ``trg_records_dirty_*`` triggers on ``_repo_seq``
-        and ``_task_seq`` so cross-process commits, reader-thread switches, and multiple writes
-        within one uncommitted transaction are always observed without per-connection
-        ``PRAGMA data_version`` drift.
-        """
+        """Return a durable SQLite-backed monotonic version counter across threads and processes."""
         active = self._active_transaction()
         if active is not None and active is not self:
             return active.task_version(task_id)
@@ -531,39 +484,57 @@ class Repository:
         active = self._active_transaction()
         if active is not None and active is not self:
             return active.list_collection(
-                collection,
-                task_id=task_id,
-                work_order_task_id=work_order_task_id,
-                status=status,
-                work_order_id=work_order_id,
-                author=author,
-                kinds=kinds_tuple,
-                tool=tool,
-                cleanup_confirmed=cleanup_confirmed,
-                conversation_id=conversation_id,
-                has_epoch=has_epoch,
-                has_attempt=has_attempt,
+                collection, task_id=task_id, work_order_task_id=work_order_task_id,
+                status=status, work_order_id=work_order_id, author=author,
+                kinds=kinds_tuple, tool=tool, cleanup_confirmed=cleanup_confirmed,
+                conversation_id=conversation_id, has_epoch=has_epoch, has_attempt=has_attempt,
             )
         sql, values = build_collection_query(
-            collection,
-            has_created_seq=bool(getattr(self, '_has_created_seq', True)),
-            task_id=task_id,
-            work_order_task_id=work_order_task_id,
-            status=status,
-            work_order_id=work_order_id,
-            author=author,
-            kinds_tuple=kinds_tuple,
-            tool=tool,
-            cleanup_confirmed=cleanup_confirmed,
-            conversation_id=conversation_id,
-            has_epoch=has_epoch,
-            has_attempt=has_attempt,
+            collection, has_created_seq=bool(getattr(self, '_has_created_seq', True)),
+            task_id=task_id, work_order_task_id=work_order_task_id, status=status,
+            work_order_id=work_order_id, author=author, kinds_tuple=kinds_tuple, tool=tool,
+            cleanup_confirmed=cleanup_confirmed, conversation_id=conversation_id,
+            has_epoch=has_epoch, has_attempt=has_attempt,
         )
         with self._connect(read_only=True) as db:
             rows = db.execute(sql, values).fetchall()
         if collection in _CAUSAL_COLLECTIONS:
             _sort_causal_rows(rows)
         return [(row[0], json.loads(row[1]), row[2]) for row in rows]
+
+    def find_latest_causal(self, collection: str, *, task_id=None, kinds=None,
+                           author=None, session_id: str | None = None,
+                           predicate=None) -> dict | None:
+        """Return newest causal record matching ``predicate`` with zero wasted overflow-page reads."""
+        kinds_tuple = tuple(dict.fromkeys(kinds)) if kinds is not None else None
+        if kinds_tuple is not None and not kinds_tuple:
+            return None
+        active = self._active_transaction()
+        if active is not None and active is not self:
+            return active.find_latest_causal(
+                collection, task_id=task_id, kinds=kinds_tuple, author=author,
+                session_id=session_id, predicate=predicate,
+            )
+        sql, values = build_causal_header_query(
+            collection, has_created_seq=bool(getattr(self, '_has_created_seq', True)),
+            task_id=task_id, kinds_tuple=kinds_tuple, author=author, session_id=session_id,
+        )
+        with self._connect(read_only=True) as db:
+            headers = db.execute(sql, values).fetchall()
+            if not headers:
+                return None
+            _sort_causal_rows(headers)
+            for header in reversed(headers):
+                row = db.execute(
+                    'SELECT body FROM records WHERE collection=? AND id=?',
+                    (collection, header[0]),
+                ).fetchone()
+                if row is None:
+                    continue
+                body = json.loads(row[0])
+                if predicate is None or predicate(body):
+                    return body
+        return None
 
     def count_collection(self, collection: str, *, task_id=None, status=None, kinds=None) -> int:
         """Return exact row count via SQLite ``COUNT(*)`` without decoding JSON bodies."""
@@ -589,12 +560,7 @@ class Repository:
         return int(row[0]) if row else 0
 
     def list_ids(self, collection: str) -> list[str]:
-        """Return only record IDs; startup id-seeding must not decode every body.
-
-        Persistent stores may contain large historical event payloads. ID seeding needs only
-        the primary-key namespace, so a dedicated projection avoids materializing multi-GB
-        bodies when a CLI process is constructed.
-        """
+        """Return only record IDs without decoding JSON bodies."""
         if not isinstance(collection, str) or not collection:
             raise ValueError('collection must be a nonempty string')
         active = self._active_transaction()
@@ -615,72 +581,67 @@ class Repository:
             rows = db.execute('SELECT id FROM records ORDER BY id').fetchall()
         return [row[0] for row in rows]
 
-    def save(
-        self, collection: str, record_id: str, body: dict, expected_revision: int
-    ) -> int:
-        """Compare-and-swap write; returns the new revision.
-
-        ``expected_revision == 0`` creates the record at revision 1. Otherwise it must equal
-        the stored revision, which is then bumped by one. A mismatch (missing row for an
-        update, or a concurrent advance) raises ``RevisionConflict``.
-        """
+    def save(self, collection: str, record_id: str, body: dict, expected_revision: int) -> int:
+        """Compare-and-swap write; returns the new revision (0 creates at 1; mismatch raises RevisionConflict)."""
         with self.transaction() as transaction:
             return transaction._write(collection, record_id, body, expected_revision)
 
     def _write(self, collection, record_id, body, expected_revision) -> int:
-        new_revision = expected_revision + 1
-        payload = json.dumps(body)
+        new_revision, payload = expected_revision + 1, json.dumps(body)
         with self._connect(read_only=False) as db:
             if expected_revision == 0:
                 try:
-                    db.execute(
-                        'INSERT INTO records (collection, id, revision, body) VALUES (?, ?, ?, ?)',
-                        (collection, record_id, new_revision, payload),
-                    )
+                    db.execute('INSERT INTO records (collection, id, revision, body) VALUES (?, ?, ?, ?)',
+                               (collection, record_id, new_revision, payload))
                 except sqlite3.IntegrityError:
                     raise RevisionConflict(f'{collection}/{record_id} already exists') from None
             else:
                 cursor = db.execute(
-                    'UPDATE records SET revision=?, body=? '
-                    'WHERE collection=? AND id=? AND revision=?',
+                    'UPDATE records SET revision=?, body=? WHERE collection=? AND id=? AND revision=?',
                     (new_revision, payload, collection, record_id, expected_revision),
                 )
                 if cursor.rowcount != 1:
-                    raise RevisionConflict(
-                        f'{collection}/{record_id} revision is not {expected_revision}'
-                    )
+                    raise RevisionConflict(f'{collection}/{record_id} revision is not {expected_revision}')
         return new_revision
 
 
 class _TransactionRepository(Repository):
     """An explicit transaction view, never installed on the shared repository."""
 
-    def __init__(self, path: Path, connection: sqlite3.Connection, *, has_created_seq: bool = True):
+    def __init__(self, path: Path, connection: sqlite3.Connection, *,
+                 has_created_seq: bool = True, parent_repo: Repository | None = None):
         self.path = Path(path)
         self._resolved_path = self.path.resolve()
         self._resolved_key = str(self._resolved_path)
         self._connection = connection
         self._has_created_seq = bool(has_created_seq)
+        self._parent_repo = parent_repo
+        if parent_repo is not None:
+            for attr in ('_startup_ws_provider', '_startup_env_provider'):
+                if hasattr(parent_repo, attr):
+                    setattr(self, attr, getattr(parent_repo, attr))
         self._dirty_any = False
         self._dirty_tasks: set[str] = set()
+        self._post_commit_callbacks: dict = {}
+
+    def register_post_commit(self, key, callback) -> None:
+        self._post_commit_callbacks[key] = callback
 
     @contextmanager
     def _connect(self, *, read_only: bool = False, timeout_s=READ_WAIT_SECONDS):
         yield self._connection
 
     @contextmanager
-    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS):
-        # Nested domain helpers deliberately join the explicit transaction view.
+    def transaction(self, *, cancelled=None, timeout_s=WRITE_WAIT_SECONDS, label: str = ''):
         yield self
 
     def _write(self, collection, record_id, body, expected_revision) -> int:
         revision = super()._write(collection, record_id, body, expected_revision)
         if collection not in _NON_DIRTY_COLLECTIONS:
             self._dirty_any = True
-            if isinstance(body, dict):
-                tid = body.get('task_id')
-                if isinstance(tid, str) and tid:
-                    self._dirty_tasks.add(tid)
+            tid = body.get('task_id') if isinstance(body, dict) else None
+            if isinstance(tid, str) and tid:
+                self._dirty_tasks.add(tid)
             if collection == 'tasks' and isinstance(record_id, str) and record_id:
                 self._dirty_tasks.add(record_id)
         return revision
@@ -706,11 +667,8 @@ def _query_durable_task_version(db: sqlite3.Connection, task_id: str | None) -> 
 
 
 def _require_supported_sqlite():
-    # WAL is part of the repository contract; reject unsupported engines before opening
-    # any file rather than silently changing journaling or attempting database repair.
     if sqlite3.sqlite_version_info < MIN_SQLITE_VERSION:
-        required = '.'.join(map(str, MIN_SQLITE_VERSION))
-        actual = '.'.join(map(str, sqlite3.sqlite_version_info))
+        required, actual = '.'.join(map(str, MIN_SQLITE_VERSION)), '.'.join(map(str, sqlite3.sqlite_version_info))
         raise RuntimeError(
             f'Plumb requires SQLite {required} or newer; this Python runtime uses SQLite {actual}. '
             'Upgrade the Python runtime linked to SQLite before opening a Plumb repository. '
@@ -718,47 +676,49 @@ def _require_supported_sqlite():
         )
 
 
-def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
-    code = getattr(error, 'sqlite_errorcode', None)
-    busy = code is not None and code & 0xff == sqlite3.SQLITE_BUSY
-    msg = str(error).lower()
-    return busy or 'database is locked' in msg or 'database table is locked' in msg
-
-
-def _commit_statement(db: sqlite3.Connection, deadline: float, cancelled) -> None:
-    """Retry ``db.commit()`` on transient cross-process WAL reader ``SQLITE_BUSY`` within deadline.
-
-    Re-checks ``cancelled`` and ``deadline`` before every attempt (including after backoff sleep)
-    and clamps sleep duration to the remaining budget with no 5ms overshoot floor.
-    """
-    while True:
-        check_wait(deadline, cancelled)
+def _run_post_commit_callbacks(callbacks) -> None:
+    first_error: BaseException | None = None
+    for callback in callbacks:
         try:
-            db.commit()
-            return
-        except sqlite3.OperationalError as error:
-            if not _is_sqlite_busy(error):
-                raise
-        check_wait(deadline, cancelled)
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(POLL_SECONDS, remaining))
+            callback()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
-def _lock_statement(db, statement, deadline, cancelled):
-    while True:
-        check_wait(deadline, cancelled)
-        try:
-            db.execute(statement)
-            return
-        except sqlite3.OperationalError as error:
-            if not _is_sqlite_busy(error):
-                raise
-        check_wait(deadline, cancelled)
-        # Retry only admission, before any read/write or external side effect is performed.
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(POLL_SECONDS, remaining))
+def _begin_timed_write_tx(path, db, deadline, cancelled, caller_label: str, inproc_ms: float) -> float:
+    t0, ok = time.monotonic(), False
+    try:
+        _lock_statement(db, 'BEGIN IMMEDIATE', deadline, cancelled,
+                        path=path, caller_label=caller_label, timings={'inproc_wait_ms': inproc_ms})
+        ok = True
+    finally:
+        begin_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+        if ok:
+            set_writer_stage(path, 'tx_body', begin_immediate_ms=begin_ms)
+        else:
+            record_stage_timing(path, begin_immediate_ms=begin_ms, label=caller_label)
+    return begin_ms
+
+
+def _commit_timed_write_tx(path, db, timeout_s: float, cancelled, caller_label: str,
+                           inproc_ms: float, begin_ms: float, body_ms: float) -> float:
+    t0, ok = time.monotonic(), False
+    set_writer_stage(path, 'commit')
+    deadline = t0 + min(COMMIT_WAIT_SECONDS, max(0.0, float(timeout_s)))
+    try:
+        _commit_statement(db, deadline, cancelled, path=path, caller_label=caller_label,
+                          timings={'inproc_wait_ms': inproc_ms, 'begin_immediate_ms': begin_ms, 'tx_body_ms': body_ms})
+        ok = True
+    finally:
+        commit_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+        if ok:
+            set_writer_stage(path, 'done', commit_ms=commit_ms)
+        else:
+            record_stage_timing(path, tx_body_ms=body_ms, commit_ms=commit_ms, label=caller_label)
+    return commit_ms
 
 
 def _migrate(db, deadline=None):

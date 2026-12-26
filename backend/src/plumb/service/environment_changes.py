@@ -649,44 +649,11 @@ def should_invalidate_environment_on_control(
     *,
     include_uncleaned_ops: bool = True,
 ) -> bool:
-    """Return True only when pause/takeover interrupts an environment-mutating or uncleaned action.
-
-    Protects an already verified ``ready`` target environment when only a Lead planning turn or
-    read-only/isolated session was stopped with confirmed cleanup.
-    """
-    from plumb.contracts.environment import environment_for
-    from plumb.contracts.io_registry import PortType
-    from plumb.kernel.effective_tags import ENVIRONMENT_CHANGING_EXPERTS
-    from plumb.kernel.port_bus import list_packets
-
-    env_state = environment_for(store, task_id)
-    env_ready = bool(env_state and env_state.get('status') == 'ready') or bool(
-        list_packets(store, task_id, port_type=PortType.RUNTIME_ENV_STATE)
+    """Delegate to pure-kernel control-time environment invalidation check."""
+    from plumb.kernel.environment_dispatch import (
+        should_invalidate_environment_on_control as _kernel_should_invalidate,
     )
-    if not env_ready:
-        return True
 
-    for stored_sess in store.list_inflight_sessions():
-        sess = stored_sess.record
-        if sess.task_id != task_id or sess.role != 'expert':
-            continue
-        wo_stored = store.load_work_order(sess.work_order_id)
-        if wo_stored is None:
-            continue
-        work = wo_stored.record
-        if is_environment_changing(work) or work.expert_id in ENVIRONMENT_CHANGING_EXPERTS:
-            return True
-
-    if any(h.get('task_id') == task_id for h in active_holds(store)):
-        return True
-
-    if include_uncleaned_ops:
-        for _key, row, _rev in store._repo.list_collection('application_resources', task_id=task_id):
-            if row.get('cleanup_confirmed') is not True:
-                return True
-        for _key, row, _rev in store._repo.list_collection(
-                'lab_operations', task_id=task_id, cleanup_confirmed=False):
-            if row.get('cleanup_confirmed') is not True:
-                return True
-
-    return False
+    return _kernel_should_invalidate(
+        store, task_id, include_uncleaned_ops=include_uncleaned_ops,
+    )

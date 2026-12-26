@@ -74,7 +74,7 @@ def _held_status(context, phase, reason, admission):
                 'paused': '任务已暂停。', 'pausing': '任务正在暂停并核对清理。',
                 'cancelled': '任务已停止。', 'cancelling': '任务正在停止并核对清理。'}
     detail = ' ' + admission['reason'] if admission else ''
-    return {'phase': status, 'wait_reason': messages[status] + detail}
+    return {'phase': status, 'wait_reason': messages[status] + detail, 'halted_by_task': True}
 
 
 def _correction_status(context, work):

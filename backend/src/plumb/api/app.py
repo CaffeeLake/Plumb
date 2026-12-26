@@ -88,7 +88,7 @@ class ContinueBody(BaseModel):
     """Optional scheduling instruction when continuing a paused or blocked task."""
 
     model_config = ConfigDict(extra='forbid')
-    enqueue: StrictBool = False
+    enqueue: StrictBool | None = None
 
 
 def create_app(service: PlumbService, *, background_worker: bool = False) -> FastAPI:
@@ -106,14 +106,14 @@ def create_app(service: PlumbService, *, background_worker: bool = False) -> Fas
     app = FastAPI(title='Plumb control plane', version='1.0.0', lifespan=lifespan)
     _add_cors(app)
     _add_error_handlers(app)
-    _add_routes(app, service)
+    _add_routes(app, service, background_worker=background_worker)
     add_research_routes(app, service)
     add_workspace_routes(app, service)
     add_conversation_routes(app, service)
     return app
 
 
-def _add_routes(app: FastAPI, service: PlumbService) -> None:
+def _add_routes(app: FastAPI, service: PlumbService, *, background_worker: bool = False) -> None:
     # Each route is a one-liner onto the service; the envelope + error mapping are handled around it.
     @app.post('/tasks')
     def start(body: StartBody):
@@ -168,9 +168,22 @@ def _add_routes(app: FastAPI, service: PlumbService) -> None:
     @app.post('/tasks/{task_id}/continue')
     def continue_task(task_id: str, body: ContinueBody | None = None):
         result = service.continue_task(task_id)
-        if body and body.enqueue and result.get('status') == 'running':
+        requested_enqueue = body.enqueue if body is not None else None
+        should_enqueue = (
+            requested_enqueue is True
+            or (
+                requested_enqueue is None
+                and (
+                    background_worker
+                    or bool(service._scheduler._requests(service._store, task_id))
+                )
+            )
+        )
+        enqueued = False
+        if should_enqueue and result.get('status') == 'running':
             result = {**result, 'invocation': service.enqueue(task_id)}
-        return _ok(result)
+            enqueued = True
+        return _ok({**result, 'enqueued': enqueued})
 
     @app.post('/tasks/{task_id}/notes')
     def notes(task_id: str, body: NoteBody):

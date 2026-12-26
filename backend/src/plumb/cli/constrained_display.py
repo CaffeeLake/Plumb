@@ -1,6 +1,7 @@
 """Render the same current responsibilities and continuation facts as the report API."""
 
 from plumb.cli.i18n import human_owner_label, tr
+from plumb.contracts.card_copy import translate_system_text
 
 
 def constrained_lines(summary):
@@ -35,7 +36,7 @@ def constrained_lines(summary):
             + '\n'.join(_blocker(row) for row in blockers)
         )
     if (snapshot or blockers) and (continuation := summary.get('continuation')):
-        lines.append(tr('恢复指引：', 'To continue: ') + continuation['reason'])
+        lines.append(tr('恢复指引：', 'To continue: ') + translate_system_text(continuation['reason']))
     return lines
 
 
@@ -43,8 +44,10 @@ def _blocker(row):
     owner = human_owner_label(row['owner'])
     req = tr('必要', 'required') if row['required'] else tr('可选', 'optional')
     work_label = row['work_order_id'] or tr('任务', 'task')
+    reason = translate_system_text(row['reason'])
+    cond = translate_system_text(row['resume_condition'])
     return (
         f"- {work_label} · {owner} · {req}"
-        f"{tr('：', ': ')}{row['reason']}"
-        f"{tr('；解除条件：', '; unblock via: ')}{row['resume_condition']}"
+        f"{tr('：', ': ')}{reason}"
+        f"{tr('；解除条件：', '; unblock via: ')}{cond}"
     )

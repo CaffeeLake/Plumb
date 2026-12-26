@@ -64,8 +64,11 @@ EXPERT_STATUS_LABELS = {
     'completed': '这位专家已完成',
     'accepted': '这位专家已完成',
     'paused': '已暂停',
+    'halted': '随任务挂起',
+    'storage_retry': '存储繁忙退避中',
     'cancelled': '已停止',
     'cleanup_pending': '等待环境清理确认',
+    'settlement_busy_pending': '收尾回执待落库',
     'planned': '待开始',
     'idle': '空闲',
 }
@@ -84,8 +87,11 @@ EXPERT_STATUS_LABELS_EN = {
     'completed': 'Specialist Done',
     'accepted': 'Specialist Done',
     'paused': 'Paused',
+    'halted': 'Task Halted',
+    'storage_retry': 'DB Busy Retry',
     'cancelled': 'Stopped',
     'cleanup_pending': 'Awaiting Cleanup',
+    'settlement_busy_pending': 'Receipt Pending',
     'planned': 'Planned',
     'idle': 'Idle',
 }
@@ -179,6 +185,7 @@ class ResearchViewModel:
     is_draining: bool = False
     retracted_zero_days: tuple[dict, ...] = ()
     needs_onboarding: bool = False
+    frozen_hint: str = ''
 
 
 class SwarmSlotScheduler:
@@ -373,7 +380,7 @@ class SwarmSlotScheduler:
             return 1
         if status in ('running', 'rework', 'format_repair_running', 'format_repair'):
             return 2
-        if status in ('waiting', 'reviewing', 'startup_retry', 'provider_retry'):
+        if status in ('waiting', 'reviewing', 'startup_retry', 'provider_retry', 'storage_retry', 'settlement_busy_pending'):
             return 3
         return 4
 
@@ -388,7 +395,7 @@ class SwarmSlotScheduler:
         elif status in ('blocked', 'failed', 'format_blocked', 'cleanup_pending'):
             icon, icon_style = '✕', 'class:state.danger'
             elapsed = tr('受阻', 'blocked')
-        elif status in ('waiting', 'reviewing', 'rework', 'startup_retry', 'provider_retry'):
+        elif status in ('waiting', 'reviewing', 'rework', 'startup_retry', 'provider_retry', 'storage_retry', 'settlement_busy_pending'):
             icon, icon_style = '⏸', 'class:work.wait'
             elapsed = '—'
         else:
@@ -543,10 +550,11 @@ class MilestoneRouter:
             owner = event.get('expert_id') or tr('专家', 'specialist')
             wo = event.get('work_order_id') or ''
             owner_key = f'{owner}:{wo}'
-            if phase in ('provider_retry', 'startup_retry', 'format_repair', 'format_repair_running'):
+            if phase in ('provider_retry', 'startup_retry', 'storage_retry', 'format_repair', 'format_repair_running'):
                 fault_label = {
                     'provider_retry': tr('模型限流自动重试中', 'rate-limited, auto-retrying'),
                     'startup_retry': tr('启动重试中', 'startup retry'),
+                    'storage_retry': tr('本地存储繁忙，自动退避重试中', 'local DB busy, auto-retrying'),
                     'format_repair': tr('正在修正输出格式', 'repairing output format'),
                     'format_repair_running': tr('正在修正输出格式', 'repairing output format'),
                 }[phase]
@@ -695,10 +703,56 @@ def build_research_view_model(
     work_axes = axes.get('work') if isinstance(axes.get('work'), dict) else {}
     goal_axes = axes.get('goal') if isinstance(axes.get('goal'), dict) else {}
     active_sessions = int(activity_axes.get('active_sessions', 0) or 0)
-    is_draining = bool(active_any or active_sessions > 0 or (getattr(controller, 'exiting', False) and task_id))
+    settlement_busy_agents = sum(1 for a in agents if isinstance(a, dict) and a.get('settlement_busy_pending'))
+    effective_active_sessions = max(0, active_sessions - settlement_busy_agents)
+    settlement_pending = bool(
+        getattr(controller, '_settlement_reconcile_needed', False)
+        or getattr(controller, 'run_settlement_pending', False)
+        or getattr(controller, '_pending_run_finish', None) is not None
+        or settlement_busy_agents > 0
+    )
+    is_draining = bool(active_any or effective_active_sessions > 0 or (getattr(controller, 'exiting', False) and task_id))
 
-    # 1. Mode pill
-    if status == 'cleanup_pending' or (getattr(controller, 'exiting', False) and task_id):
+    # 1. Mode pill & frozen queue summary
+    work_groups = state.get('work_orders_by_status') if isinstance(state.get('work_orders_by_status'), dict) else {}
+    if 'pending_work_orders' in work_axes and 'waiting_work_orders' in work_axes:
+        pending_wos = int(work_axes.get('pending_work_orders', 0) or 0)
+        waiting_wos = int(work_axes.get('waiting_work_orders', 0) or 0)
+    else:
+        wo_by_id: dict[str, dict] = {}
+        for row in state.get('work_orders') or ():
+            if isinstance(row, dict) and row.get('work_order_id'):
+                wo_by_id[row['work_order_id']] = row
+        for agent in (*agents, *(state.get('research_members') or ())):
+            if isinstance(agent, dict):
+                for row in agent.get('work_orders') or ():
+                    if isinstance(row, dict) and row.get('work_order_id'):
+                        wo_by_id.setdefault(row['work_order_id'], row)
+
+        def _is_waiting_item(item) -> bool:
+            meta = item if isinstance(item, dict) else wo_by_id.get(str(item))
+            return bool(isinstance(meta, dict) and meta.get('waiting_for'))
+
+        pending_items = work_groups.get('pending') or ()
+        paused_items = work_groups.get('paused') or ()
+        pending_waiting = sum(1 for item in pending_items if _is_waiting_item(item))
+        paused_waiting = sum(1 for item in paused_items if _is_waiting_item(item))
+        pending_wos = (len(pending_items) - pending_waiting) + (len(paused_items) - paused_waiting)
+        waiting_wos = len(work_groups.get('waiting') or ()) + pending_waiting + paused_waiting
+    cleanup_raw = state.get('cleanup_pending')
+    owned_cleanup = bool(
+        isinstance(cleanup_raw, dict)
+        and cleanup_raw.get('blocked', True)
+        and not cleanup_raw.get('dependency_only')
+    )
+    pause_source = str((state.get('pause') or {}).get('source') or '') if isinstance(state.get('pause'), dict) else ''
+    planning_kind = str((state.get('planning') or {}).get('failure_kind') or '') if isinstance(state.get('planning'), dict) else ''
+    has_storage_retry = any(
+        isinstance(f, dict) and f.get('error_kind') == 'repository_busy' and f.get('retry_state') == 'waiting'
+        for f in (state.get('execution_failures') or ())
+    )
+    frozen_hint = ''
+    if status == 'cleanup_pending' or owned_cleanup or (getattr(controller, 'exiting', False) and task_id):
         if is_draining:
             mode_kind, mode_label, mode_style = (
                 'cleanup',
@@ -724,24 +778,49 @@ def build_research_view_model(
                 tr('⏸ 已挂起等待清理确认 · 输入 /continue 恢复', '⏸ Suspended awaiting cleanup · run /continue'),
                 'class:frame.title.mode.cleanup',
             )
+    elif settlement_pending and not active_any and effective_active_sessions == 0:
+        mode_kind, mode_label, mode_style = (
+            'settlement_waiting',
+            tr('⏳ 收尾回执待落库 · 锁释放自动补齐', '⏳ Finalizing receipt · auto-reconciling on lock release'),
+            'class:frame.title.mode.paused',
+        )
     elif status == 'running' or active_any:
+        run_label = (
+            tr('⚡ 研究运行中 · 本地存储繁忙自动重试中', '⚡ Research active · DB busy auto-retrying')
+            if (has_storage_retry and effective_active_sessions == 0)
+            else tr('⚡ 研究运行中', '⚡ Research active')
+        )
         mode_kind, mode_label, mode_style = (
             'running',
-            tr('⚡ 研究运行中', '⚡ Research active'),
+            run_label,
             'class:frame.title.mode.run',
         )
     elif status == 'paused':
-        mode_kind, mode_label, mode_style = (
-            'paused',
-            tr('⏸ 研究已暂停 · 可继续聊天', '⏸ Research paused · chat ready'),
-            'class:frame.title.mode.paused',
-        )
+        if pause_source == 'repository_busy_exhausted':
+            p_lbl = tr('⏸ 存储繁忙已保护暂停 · /continue 继续', '⏸ DB busy auto-paused · /continue to resume')
+        elif pause_source == 'provider_quota_exhausted':
+            p_lbl = tr('⏸ 配额耗尽已自动暂停 · /continue 继续', '⏸ Quota auto-paused · /continue to resume')
+        else:
+            p_lbl = tr('⏸ 研究已暂停 · 可继续聊天', '⏸ Research paused · chat ready')
+        if pending_wos or waiting_wos:
+            frozen_hint = tr(
+                f'  ⏸ 剩余 {pending_wos} 待调度 / {waiting_wos} 等待重试/前置工单已保留 · 输入 /continue 继续研究',
+                f'  ⏸ {pending_wos} pending / {waiting_wos} waiting work orders preserved · run /continue to resume',
+            )
+        mode_kind, mode_label, mode_style = ('paused', p_lbl, 'class:frame.title.mode.paused')
     elif status in ('blocked', 'failed'):
-        mode_kind, mode_label, mode_style = (
-            'blocked',
-            tr('⚠ 研究暂时受阻 · 可继续聊天', '⚠ Research blocked · chat ready'),
-            'class:frame.title.mode.paused',
-        )
+        if planning_kind == 'repository_busy':
+            b_lbl = tr('⚠ 本地存储写入瞬时繁忙 · /continue 继续', '⚠ Local DB write busy · /continue to resume')
+        elif planning_kind in ('empty_model_output', 'malformed_model_output'):
+            b_lbl = tr('⚠ 模型输出瞬时异常 · /continue 重试', '⚠ Transient model output fault · /continue to retry')
+        else:
+            b_lbl = tr('⚠ 研究暂时受阻 · 可继续聊天', '⚠ Research blocked · chat ready')
+        if pending_wos or waiting_wos:
+            frozen_hint = tr(
+                f'  ⏸ 剩余 {pending_wos} 待调度 / {waiting_wos} 等待重试/前置工单未丢失 · 输入 /continue 继续（Ctrl+O 查看详情）',
+                f'  ⏸ {pending_wos} pending / {waiting_wos} waiting work orders intact · run /continue (Ctrl+O for details)',
+            )
+        mode_kind, mode_label, mode_style = ('blocked', b_lbl, 'class:frame.title.mode.paused')
     elif status == 'completed':
         mode_kind, mode_label, mode_style = (
             'done',
@@ -868,6 +947,7 @@ def build_research_view_model(
         is_draining=is_draining,
         retracted_zero_days=retracted_zero_days,
         needs_onboarding=bool(getattr(controller, 'needs_onboarding', False)),
+        frozen_hint=frozen_hint,
     )
 
 
@@ -1331,7 +1411,7 @@ def render_hud_expanded_lines(vm: ResearchViewModel, width: int) -> list[Fragmen
             lines.append(_render_slot_row(slot_rows[idx], inner, overflow=row_overflow, active_mode=vm.active_count > 0))
         else:
             placeholder = (
-                tr('  · 暂无更多活跃专家，按 Ctrl+O 查看完整记录', '  · No active specialists right now; press Ctrl+O for Inspector')
+                (vm.frozen_hint or tr('  · 暂无更多活跃专家，按 Ctrl+O 查看完整记录', '  · No active specialists right now; press Ctrl+O for Inspector'))
                 if idx == 0 and not slot_rows
                 else ''
             )

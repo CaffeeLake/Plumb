@@ -65,6 +65,13 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         takes_arg=True,
     ),
     CommandSpec('/status', '在对话流显示当前四维状态摘要', 'Print a concise 4-way status summary', primary=False),
+    CommandSpec(
+        '/doctor',
+        '检查工作区健康、SQLite 与写锁耗时诊断',
+        'Inspect workspace health, SQLite, and write-lock diagnostics',
+        primary=False,
+        aliases=('/diag',),
+    ),
     CommandSpec('/help', '打开快捷键与命令提示卡片', 'Toggle keyboard shortcuts and slash command help', primary=False),
     CommandSpec(
         '/onboard',

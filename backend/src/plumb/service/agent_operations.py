@@ -26,11 +26,13 @@ class AgentOperations:
         self._require_task(task_id)
         return task_progress(self._store, task_id)
 
-    def agents(self, task_id):
+    def agents(self, task_id, *, include_history: bool = True):
+        from plumb.kernel.store import store_read_scope
         from plumb.service.research_members import research_members
 
         self._require_task(task_id)
-        return research_members(self._store, task_id, self._evidence)
+        with store_read_scope(self._store, task_id):
+            return research_members(self._store, task_id, self._evidence, include_history=include_history)
 
     def trace(self, task_id):
         from plumb.kernel.store import KernelStore

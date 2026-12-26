@@ -58,7 +58,7 @@ def _refusal_context(store, task_id, task, works, sessions_by_id, agents_by_id, 
     }
 
 
-def research_members(store, task_id, evidence=None, *, execution=None):
+def research_members(store, task_id, evidence=None, *, execution=None, include_history: bool = True):
     agents = [body for _, body, _ in store._repo.list_collection(AGENTS, task_id=task_id)]
     sessions = (
         store.list_sessions_for_task(task_id)
@@ -82,9 +82,18 @@ def research_members(store, task_id, evidence=None, *, execution=None):
     deliveries, delivered = _delivery_facts(records)
     deliveries = {key: current_delivery(work, deliveries.get(key)) for key, work in works.items()}
     successors = {work.replacement_of: key for key, work in works.items() if work.replacement_of}
-    history = task_work_history(store, task_id, works, sessions, records, owners=owners)
-    calls = [row for _, row, _ in store._repo.list_collection('host_tool_calls', task_id=task_id)]
-    references = task_evidence_references(sessions, works, records, calls, owners=owners)
+    history = (
+        task_work_history(store, task_id, works, sessions, records, owners=owners)
+        if include_history else {}
+    )
+    calls = (
+        [row for _, row, _ in store._repo.list_collection('host_tool_calls', task_id=task_id)]
+        if include_history else []
+    )
+    references = (
+        task_evidence_references(sessions, works, records, calls, owners=owners)
+        if include_history else {}
+    )
     execution = work_execution_context(store, task_id) if execution is None else execution
     task = execution['task']
     refusal_ctx = _refusal_context(store, task_id, task, works, sessions_by_id, agents_by_id, execution['now'])
@@ -97,8 +106,13 @@ def research_members(store, task_id, evidence=None, *, execution=None):
     executed = _executed_sessions(sessions, evidence, already_executed=delivered) | delivered
     cleanup = execution['cleanup']
     usage = MeteringStore(store._repo).by_session(task_id)
-    members = [_member(agent, grouped[agent['agent_id']], views, deliveries, owners, executed, task, cleanup, usage)
-               for agent in sorted(agents, key=lambda row: _sequence(row['agent_id']))]
+    members = [
+        _member(
+            agent, grouped[agent['agent_id']], views, deliveries, owners, executed, task, cleanup, usage,
+            evidence=evidence, store=store,
+        )
+        for agent in sorted(agents, key=lambda row: _sequence(row['agent_id']))
+    ]
     for member in members:
         member['evidence_references'] = references.get(member['agent_id'], [])
         owned_usage = {row['session_id']: usage[row['session_id']]
@@ -153,7 +167,10 @@ def _delivery_facts(records):
     return {key: value[1] for key, value in latest.items()}, executed
 
 
-def _member(agent, sessions, works, deliveries, owners, executed, task, cleanup, usage):
+def _member(
+    agent, sessions, works, deliveries, owners, executed, task, cleanup, usage, *,
+    evidence=None, store=None,
+):
     grouped = defaultdict(list)
     for session in sessions:
         if session['work_order_id'] in works:
@@ -162,8 +179,37 @@ def _member(agent, sessions, works, deliveries, owners, executed, task, cleanup,
                    if row['session_id'] == agent.get('active_session_id') and row['status'] == 'running'), None)
     current = active or (sessions[-1] if sessions else None)
     work_id = current['work_order_id'] if current else None
-    return {**agent, 'task_goal': task.goal, 'task_status': task.status,
-            'task_cleanup_blocked': bool(cleanup and cleanup['blocked'] and not cleanup.get('dependency_only')),
+    cleanup_blocked = bool(cleanup and cleanup['blocked'] and not cleanup.get('dependency_only'))
+    settlement_busy_pending = False
+    projected_agent = dict(agent)
+    if (
+        active is not None
+        and evidence is not None
+        and callable(getattr(evidence, 'exists', None))
+        and evidence.exists(task.task_id, f"{active['session_id']}-process-settlement_busy")
+    ):
+        from plumb.kernel.attempt_execution import session_cleanup_confirmed_with_store
+        from plumb.persistence.session_runtime import SessionRuntime
+
+        busy_rec = SessionRuntime(evidence, task.task_id, active['session_id']).read('settlement_busy')
+        busy_clean = isinstance(busy_rec, dict) and (
+            busy_rec.get('cleanup_confirmed') is True
+            or (
+                store is not None
+                and session_cleanup_confirmed_with_store(store, evidence, task.task_id, active['session_id'])
+            )
+        )
+        active = None
+        projected_agent['active_session_id'] = None
+        if busy_clean:
+            settlement_busy_pending = True
+            projected_agent['status'] = 'settlement_busy_pending'
+        else:
+            cleanup_blocked = True
+            projected_agent['status'] = 'cleanup_pending'
+    return {**projected_agent, 'task_goal': task.goal, 'task_status': task.status,
+            'task_cleanup_blocked': cleanup_blocked,
+            'settlement_busy_pending': settlement_busy_pending,
             'current_work_id': work_id if work_id in works else None,
             'current_session_id': active['session_id'] if active else None,
             'usage': _member_usage(sessions, usage),

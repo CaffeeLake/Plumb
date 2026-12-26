@@ -28,6 +28,16 @@ MAX_RATE_LIMIT_ATTEMPTS = 3
 MAX_TRANSPORT_ATTEMPTS = 3
 MAX_POST_TURN_PROTOCOL_RETRIES = 2
 MAX_EXPERT_TOOL_ARGUMENT_RETRIES = 1
+MAX_REPOSITORY_BUSY_RETRIES = 3
+PENDING_RETRY_WAIT_KINDS = ('startup_retry', 'provider_retry', 'storage_retry', 'format_repair')
+PENDING_QUEUE_WAIT_KINDS = (*PENDING_RETRY_WAIT_KINDS, 'lab_cleanup')
+_EXTRA_DIAG_KEYS = (
+    'exception_type', 'process_started', 'traceback_ref', 'remediation_hint',
+    'timeout_kind', 'config_identity', 'source', 'failed_stage', 'transaction_started',
+    'caller_label', 'inproc_wait_ms', 'begin_immediate_ms', 'tx_body_ms', 'commit_wait_ms',
+    'queue_depth', 'active_holder', 'last_holder', 'model_turn_completed',
+    'local_process_cleanup_confirmed',
+)
 TOOL_ERROR_FIELDS = ('code', 'tool', 'validation', 'first_call_id', 'call_id',
                      'existing_decision_id', 'next_action', 'guidance',
                      'invalid_call_count', 'same_arguments_count')
@@ -39,7 +49,15 @@ def scope_key(task_id, work=None):
 
 def retry_state(store, task_id, work=None):
     row = store._repo.load(RETRIES, scope_key(task_id, work))
-    return row[0] if row else None
+    if not row:
+        return None
+    state = row[0]
+    if state.get('recovery_cleanup_confirmed') is True and state.get('cleanup_confirmed') is not True:
+        # Older takeovers set the retry flag before the session passed its cleanup check.
+        failure = store._repo.load(FAILURES, state['session_id'])
+        if not failure or not is_recovery_cleanup_confirmed(failure[0]):
+            return {**state, 'recovery_cleanup_confirmed': False}
+    return state
 
 
 def _save_state(store, key, body):
@@ -165,6 +183,15 @@ def record_failure(store, session, error, now):
         else retryable_tool_argument_failure(store, session, work, error, prior)
     )
     tool_argument_failures = prior.get('tool_argument_failures', 0) + (1 if tool_arg_retryable else 0)
+    is_repo_busy = (error.diagnostics or {}).get('error_kind') == 'repository_busy'
+    repo_busy_retryable = bool(
+        not quota_exhausted
+        and is_repo_busy
+        and error.cleanup_confirmed is True
+        and _post_turn_cleanup_problem(store, session, work, prior) == ''
+    )
+    repo_busy_failures = prior.get('repository_busy_failures', 0) + (1 if repo_busy_retryable else 0)
+    repo_busy_exhausted = bool(repo_busy_retryable and repo_busy_failures > MAX_REPOSITORY_BUSY_RETRIES)
     recovery_sessions = list(prior.get('recovery_sessions', []))
     if post_turn_protocol:
         recovery_sessions = list(dict.fromkeys([*recovery_sessions, session.session_id]))
@@ -174,6 +201,10 @@ def record_failure(store, session, error, now):
         recovery_sessions = list(dict.fromkeys([*recovery_sessions, session.session_id]))
         if retry_at is None and tool_argument_failures <= MAX_EXPERT_TOOL_ARGUMENT_RETRIES:
             retry_at = now + 2 ** tool_argument_failures
+    if repo_busy_retryable:
+        recovery_sessions = list(dict.fromkeys([*recovery_sessions, session.session_id]))
+        if retry_at is None and not repo_busy_exhausted:
+            retry_at = now + 2 ** repo_busy_failures
     transport = (not quota_exhausted
                  and not rate_limit_failure({'provider_error': error.diagnostics.get('provider_error')})
                  and provider_transport_failure(
@@ -202,15 +233,25 @@ def record_failure(store, session, error, now):
             'retryable_tool_arguments': tool_arg_retryable,
             'tool_argument_failures': tool_argument_failures,
             'max_tool_argument_retries': MAX_EXPERT_TOOL_ARGUMENT_RETRIES,
+            'retryable_repository_busy': repo_busy_retryable,
+            'repository_busy_failures': repo_busy_failures,
+            'max_repository_busy_retries': MAX_REPOSITORY_BUSY_RETRIES,
+            'repository_busy_exhausted': repo_busy_exhausted,
             'retryable_transport': transport, 'transport_failures': transport_failures,
             'max_transport_attempts': MAX_TRANSPORT_ATTEMPTS,
             'recovery_sessions': recovery_sessions}
     if error.diagnostics.get('error_kind') == 'lab_cleanup_dependency':
         body.update(cleanup_dependencies=error.diagnostics['cleanup_dependencies'],
                     remote_call_started=False)
-    for extra_key in ('exception_type', 'process_started', 'traceback_ref', 'remediation_hint', 'timeout_kind', 'config_identity'):
+    for extra_key in _EXTRA_DIAG_KEYS:
         if extra_key in error.diagnostics and error.diagnostics[extra_key] is not None:
             body[extra_key] = error.diagnostics[extra_key]
+    if error.cleanup_confirmed is not True and 'unconfirmed_external_ops_at_receipt' not in body:
+        from plumb.kernel.cleanup_confirmation import _collect_uncleaned_session_external_ids
+
+        snap_ops = _collect_uncleaned_session_external_ids(store, session.task_id, session.session_id)
+        if snap_ops is not None:
+            body['unconfirmed_external_ops_at_receipt'] = snap_ops
     if transport:
         body['provider_error'] = error.diagnostics.get('provider_error')
     if error.diagnostics.get('tool'):
@@ -317,25 +358,84 @@ def _retire_poisoned_thread(store, session, *, reason='protocol_timeout',
 
 
 def _has_uncleaned_external_resources(store, task_id, session_id=None):
-    _ = session_id
     repo = getattr(store, '_repo', None)
     if repo is None:
         return False
-    lab_rows = repo.list_collection('lab_operations', task_id=task_id, cleanup_confirmed=False)
-    if any(row.get('task_id') == task_id and not row.get('cleanup_confirmed', False)
-           for _identifier, row, _revision in lab_rows):
+    lab_rows = repo.list_collection('lab_operations', task_id=task_id)
+    if any(
+        row.get('task_id') == task_id
+        and (session_id is None or row.get('session_id') == session_id)
+        and row.get('cleanup_confirmed') is not True
+        for _identifier, row, _revision in lab_rows
+    ):
         return True
     app_rows = repo.list_collection('application_resources', task_id=task_id)
-    if any(row.get('task_id') == task_id and not row.get('cleanup_confirmed', False)
-           for _identifier, row, _revision in app_rows):
+    if any(
+        row.get('task_id') == task_id
+        and (
+            session_id is None
+            or row.get('session_id') == session_id
+            or row.get('owner_session_id') == session_id
+        )
+        and row.get('cleanup_confirmed') is not True
+        for _identifier, row, _revision in app_rows
+    ):
         return True
     return False
 
 
-def settle_failed_session(store, session, error, failure, *, ids=None, now=None):
+def _pause_on_repository_busy_exhausted(
+    store, task, session, failure, *, ids=None, now=None, effective_task_status=None,
+):
+    from plumb.kernel.environment_dispatch import should_invalidate_environment_on_control
+    from plumb.kernel.pause import pause_request
+    from plumb.persistence.environment_state import invalidate
+
+    task_id = session.record.task_id
+    eff_status = effective_task_status or task.record.status
+    if eff_status != statuses.RUNNING:
+        return task
+    if should_invalidate_environment_on_control(store, task_id, include_uncleaned_ops=True):
+        invalidate(store, ids, task_id, '存储写入连续超时触发保护暂停；恢复动态研究前需重新检查服务就绪。')
+        task = store.load_task(task_id) or task
+    store.save_task(Stored(task.record.with_status(statuses.PAUSING), task.revision))
+    for row in store.list_work_orders(task_id):
+        if row.record.work_order_id == session.record.work_order_id:
+            continue
+        if row.record.status in (statuses.PENDING, statuses.WAITING):
+            store.save_work_order(Stored(row.record.with_status(statuses.PAUSED), row.revision))
+    created_at = now if now is not None else (failure.get('created_at') if isinstance(failure, dict) else None)
+    decision_id = ids.mint('dec') if ids is not None else f'dec-busy-pause-{session.record.session_id}'
+    store.append_decision(decision_id, pause_request(
+        task_id,
+        'repository_busy_exhausted',
+        created_at,
+        error_type='RepositoryBusy',
+        session_id=session.record.session_id,
+        failure_id=session.record.session_id,
+    ))
+    evt_id = ids.mint('evt') if ids is not None else f'evt-busy-pause-{session.record.session_id}'
+    if store._repo.load('events', evt_id) is None:
+        store.append_event(evt_id, {
+            'kind': 'repository_busy_paused',
+            'task_id': task_id,
+            'source_session_id': session.record.session_id,
+            'work_order_id': session.record.work_order_id,
+            'recorded_at': created_at,
+            'reason': failure.get('reason', ''),
+            'simulation': True,
+        })
+    return store.load_task(task_id) or task
+
+
+def settle_failed_session(
+    store, session, error, failure, *, ids=None, now=None, effective_task_status=None,
+):
     from plumb.kernel.agents import finish_agent
     from plumb.kernel.pause import pause_request
 
+    if session.record.status in (statuses.SESSION_FINISHED, statuses.SESSION_BLOCKED):
+        return
     task = store.load_task(session.record.task_id)
     if not error.cleanup_confirmed:
         diagnostics = error.diagnostics or {}
@@ -397,6 +497,11 @@ def settle_failed_session(store, session, error, failure, *, ids=None, now=None)
         return
     store.save_session(Stored(session.record.with_status(statuses.SESSION_BLOCKED).released(), session.revision))
     finish_agent(store, session.record.session_id)
+    if isinstance(failure, dict) and failure.get('repository_busy_exhausted'):
+        task = _pause_on_repository_busy_exhausted(
+            store, task, session, failure,
+            ids=ids, now=now, effective_task_status=effective_task_status,
+        )
     ctx_exceeded = (
         failure.get('error_kind') == ERROR_KIND_CONTEXT_WINDOW_EXCEEDED
         or context_window_exceeded_failure(failure)
@@ -421,11 +526,24 @@ def settle_failed_session(store, session, error, failure, *, ids=None, now=None)
         wait_reason = f"{failure['reason']} | 上次工具参数报错摘要: {failure['last_tool_error_summary']}"
     updated = replace(work.record, status=statuses.BLOCKED, wait_reason=wait_reason)
     if failure['retry_at'] is not None:
-        waiting = 'provider_retry' if rate_limit_failure(failure) else 'startup_retry'
+        waiting = (
+            'provider_retry' if rate_limit_failure(failure)
+            else 'storage_retry' if failure.get('retryable_repository_busy')
+            else 'startup_retry'
+        )
         updated = replace(updated, status=statuses.PENDING, waiting_for=waiting)
+    elif failure.get('repository_busy_exhausted'):
+        updated = replace(updated, status=statuses.PAUSED, waiting_for='storage_retry')
+    eff_status = effective_task_status or task.record.status
     if task.record.status in (statuses.PAUSING, statuses.PAUSED):
-        updated = updated.with_status(statuses.PAUSED)
-    elif task.record.status in (statuses.CANCELLING, statuses.CANCELLED):
+        eff_status = task.record.status
+    fatal_prestart = failure.get('error_kind') in (
+        'executor_config_invalid', 'executor_capability_unsupported', 'input_limit',
+    )
+    if eff_status in (statuses.PAUSING, statuses.PAUSED):
+        if not fatal_prestart:
+            updated = updated.with_status(statuses.PAUSED)
+    elif eff_status in (statuses.CANCELLING, statuses.CANCELLED):
         updated = updated.with_status(statuses.CANCELLED)
     store.save_work_order(Stored(updated, work.revision))
 
@@ -439,6 +557,7 @@ def retry_wait_reason(store, task_id, work, now):
                  else '服务商传输链路中断，等待恢复后继续' if provider_transport_failure(state)
                  else '执行器协议超时，等待退避后重试' if state.get('retryable_protocol_timeout')
                  else '工具参数校验连续失败，等待退避后新开干净线程重试' if state.get('retryable_tool_arguments')
+                 else '本地存储写锁繁忙，等待退避后重试' if state.get('retryable_repository_busy')
                  else '启动失败，等待退避后重试')
         detail = state.get('last_tool_error_summary') if state.get('retryable_tool_arguments') else state['reason']
         return f"{reason}：{detail or state['reason']}"
@@ -457,6 +576,7 @@ def claim_retry(store, session, *, tool_protocol=None):
             recovery = {**recovery, 'pending': False, 'attempts': recovery['attempts'] + 1,
                         'claimed_session_id': session.session_id}
         _save_state(store, key, {**state, 'active_session_id': session.session_id,
+                                'retry_at': None,
                                 **({'tool_protocol_recovery': recovery} if recovery else {})})
 
 
@@ -470,6 +590,8 @@ def execution_succeeded(store, session):
                                 'active_session_id': None, 'startup_failures': 0,
                                 'protocol_failures': 0,
                                 'tool_argument_failures': 0,
+                                'repository_busy_failures': 0,
+                                'repository_busy_exhausted': False,
                                 'rate_limit_failures': 0, 'transport_failures': 0,
                                 'recovery_sessions': []})
 
@@ -480,6 +602,7 @@ def rearm_retry(store, task_id, work, now, *, failure=None, tool_protocol=None):
         state = {**state, **failure}
     if state:
         limited = rate_limit_failure(state)
+        is_repo_busy = state.get('error_kind') == 'repository_busy'
         session = store.load_session(state['session_id']).record
         chain = state.get('recovery_sessions') or ([state['session_id']] if limited else [])
         if limited:
@@ -489,11 +612,16 @@ def rearm_retry(store, task_id, work, now, *, failure=None, tool_protocol=None):
             'active_session_id': None, 'resolved': False, 'startup_failures': 0,
             'protocol_failures': 0,
             'tool_argument_failures': 0,
+            'repository_busy_failures': 0,
+            'repository_busy_exhausted': False,
+            'retryable_repository_busy': is_repo_busy,
+            'max_repository_busy_retries': state.get('max_repository_busy_retries', MAX_REPOSITORY_BUSY_RETRIES),
             'max_protocol_retries': state.get('max_protocol_retries', MAX_POST_TURN_PROTOCOL_RETRIES),
             'max_tool_argument_retries': state.get('max_tool_argument_retries', MAX_EXPERT_TOOL_ARGUMENT_RETRIES),
             'rate_limit_failures': 0, 'recovery_sessions': chain,
-            'provider_id': session.provider_id, 'recovery_cleanup_confirmed': True,
-            'retryable_startup': (False if is_config_invalid
+            'provider_id': session.provider_id,
+            'recovery_cleanup_confirmed': bool(state.get('recovery_cleanup_confirmed')),
+            'retryable_startup': (False if (is_config_invalid or is_repo_busy)
                                   else not limited and not provider_transport_failure(state)
                                   and tool_protocol is None),
             'retryable_transport': not limited and provider_transport_failure(state),
@@ -504,12 +632,44 @@ def rearm_retry(store, task_id, work, now, *, failure=None, tool_protocol=None):
             'tool_protocol_recovery': tool_protocol or {}})
 
 
+def is_recovery_cleanup_confirmed(row: dict | None) -> bool:
+    return isinstance(row, dict) and row.get('recovery_cleanup_confirmed') is True
+
+
+def is_failure_cleanup_reconciled(row: dict | None) -> bool:
+    if not isinstance(row, dict) or row.get('cleanup_confirmed') is True:
+        return True
+    return is_recovery_cleanup_confirmed(row)
+
+
 def confirm_recovery_cleanup(store, session):
+    loaded_fail = store._repo.load(FAILURES, session.session_id)
+    if (
+        isinstance(loaded_fail, tuple)
+        and len(loaded_fail) == 2
+        and isinstance(loaded_fail[0], dict)
+        and loaded_fail[0].get('cleanup_confirmed') is not True
+        and loaded_fail[0].get('recovery_cleanup_confirmed') is not True
+    ):
+        # Preserve historical cleanup_confirmed fault value intact while recording per-session reconciliation.
+        store._repo.save(
+            FAILURES,
+            session.session_id,
+            {**loaded_fail[0], 'recovery_cleanup_confirmed': True},
+            loaded_fail[1],
+        )
     work = store.load_work_order(session.work_order_id)
     work = work.record if work else None
     state = retry_state(store, session.task_id, work)
-    if state and state['session_id'] == session.session_id:
-        _save_state(store, scope_key(session.task_id, work), {**state, 'recovery_cleanup_confirmed': True})
+    if not state:
+        return
+    updates = {}
+    if state.get('session_id') == session.session_id:
+        updates['recovery_cleanup_confirmed'] = True
+    if state.get('active_session_id') == session.session_id:
+        updates['active_session_id'] = None
+    if updates:
+        _save_state(store, scope_key(session.task_id, work), {**state, **updates})
 
 
 def has_startup_retry(store, task_id, *, include_lead=False, now=None):
@@ -536,6 +696,12 @@ def has_startup_retry(store, task_id, *, include_lead=False, now=None):
 
 
 def _retry_status(store, row, state, now, *, replaced=()):
+    if not is_failure_cleanup_reconciled(row):
+        if state and state.get('active_session_id') == row.get('session_id'):
+            active = store.load_session(state['active_session_id'])
+            if active and active.record.status == statuses.SESSION_RUNNING:
+                return 'running'
+        return 'cleanup_pending'
     if state and state.get('resolved'):
         return 'resolved'
     if state and state['session_id'] != row['session_id']:
@@ -544,20 +710,14 @@ def _retry_status(store, row, state, now, *, replaced=()):
         active = store.load_session(state['active_session_id'])
         if active and active.record.status == statuses.SESSION_RUNNING:
             return 'running'
-    if row.get('cleanup_confirmed') is False and not (state or {}).get('recovery_cleanup_confirmed'):
-        return 'cleanup_pending'
-    cleanup_ok = (
-        row.get('cleanup_confirmed') is True
-        or bool((state or {}).get('recovery_cleanup_confirmed'))
-    )
-    if row.get('work_order_id') and row['work_order_id'] in replaced and cleanup_ok:
+    if row.get('work_order_id') and row['work_order_id'] in replaced:
         return 'superseded'
     retry_at = state.get('retry_at') if state else row.get('retry_at')
     if retry_at is not None:
         return 'waiting' if retry_at > now else 'ready'
     if (row.get('retryable_startup') or row.get('retryable_transport')
             or row.get('retryable_rate_limit') or row.get('retryable_protocol_timeout')
-            or row.get('retryable_tool_arguments')):
+            or row.get('retryable_tool_arguments') or row.get('retryable_repository_busy')):
         return 'exhausted'
     return 'blocked'
 
@@ -576,11 +736,11 @@ def execution_failures(store, task_id, *, now=None):
         work = stored.record if stored else None
         state = retry_state(store, task_id, work)
         retry_status = _retry_status(store, row, state, now, replaced=replaced)
-        if state is None and work and work.status == statuses.COMPLETED:
+        if state is None and work and work.status == statuses.COMPLETED and is_failure_cleanup_reconciled(row):
             retry_status = 'resolved'
         result.append({**row, 'current_status': work.status if work else store.load_task(task_id).record.status,
                        'retry_at': state.get('retry_at') if state else row.get('retry_at'),
-                       'recovery_cleanup_confirmed': bool(state and state.get('recovery_cleanup_confirmed')),
+                       'recovery_cleanup_confirmed': is_recovery_cleanup_confirmed(row),
                        'retry_state': retry_status})
     return sorted(result, key=lambda row: (row.get('created_at', 0), row['session_id']))
 

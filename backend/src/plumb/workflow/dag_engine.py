@@ -124,13 +124,12 @@ def _environment_is_live_ready(store, task_id: str) -> bool:
 def _environment_blocks_runtime_packets(store, task_id: str) -> bool:
     """Return True when durable host environment_state invalidates RuntimeEnvState packets."""
     env_state = environment_for(store, task_id)
-    if isinstance(env_state, dict) and not lead_managed(env_state):
-        if (
-            env_state.get('status') != 'ready'
-            or env_state.get('needs_reverify')
-            or env_state.get('service_ready') is False
-        ):
-            return True
+    if not isinstance(env_state, dict):
+        return False
+    if env_state.get('needs_reverify') or env_state.get('service_ready') is False:
+        return True
+    if not lead_managed(env_state) and env_state.get('status') != 'ready':
+        return True
     return False
 
 
@@ -1123,17 +1122,13 @@ def _active_quota_circuit(
     store, task_id: str, now: float, *, provider_id: str | None = None,
 ) -> dict | None:
     """Return active provider quota circuit-breaker info for ``task_id``, or ``None``."""
+    from plumb.persistence.provider_cooldown import active_task_quota_circuit
+
     if store is None or not hasattr(store, '_repo'):
         return None
     if provider_id:
         return quota_circuit_status(store, str(provider_id), now)
-    demand = store._repo.load('scheduling_demands', task_id)
-    if demand is not None and isinstance(demand[0], dict) and demand[0].get('provider_id'):
-        return quota_circuit_status(store, str(demand[0]['provider_id']), now)
-    for pid, _body, _rev in store._repo.list_collection(COOLDOWN_COLLECTION):
-        if circuit := quota_circuit_status(store, pid, now):
-            return circuit
-    return None
+    return active_task_quota_circuit(store, task_id, now)
 
 
 def _auto_verify_batch_digest(work) -> str:
@@ -1155,11 +1150,19 @@ def _auto_verify_batch_digest(work) -> str:
     return ''
 
 
-def _is_non_cloneable_auto_verify_block(store, task_id: str, work) -> bool:
+def _is_non_cloneable_auto_verify_block(store, task_id: str, work, *, superseded=None) -> bool:
     """True when a BLOCKED ``:auto_verify`` WO failed due to backpressure/busy/unconfirmed cleanup."""
     if work.status != statuses.BLOCKED:
         return False
+    if superseded is None and hasattr(store, '_repo'):
+        from plumb.kernel.work_replacement import replacements
+
+        superseded = replacements(store, task_id)
+    if superseded and work.work_order_id in superseded:
+        return False
     state = retry_state(store, task_id, work) or {}
+    if state.get('resolved'):
+        return False
     if not state and hasattr(store, '_repo'):
         rows = [
             body for _sid, body, _rev in store._repo.list_collection('runtime_failures', task_id=task_id)
@@ -1177,6 +1180,8 @@ def _is_non_cloneable_auto_verify_block(store, task_id: str, work) -> bool:
     combined_reason = (wait_reason + ' ' + str(state.get('reason') or '')).lower()
     if (state.get('error_kind') == 'repository_busy'
             or 'repository is busy' in combined_reason
+            or 'repository write lock' in combined_reason
+            or 'repository commit remained busy' in combined_reason
             or 'database is locked' in combined_reason):
         return True
     return False
@@ -1645,10 +1650,13 @@ def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: 
     from plumb.workflow.conductor.plan_results import latest_plan
     from plumb.workflow.environment import ensure_preparation
 
+    from plumb.kernel.port_publication import defer_port_disk_exports
+
     ensure_preparation(store, ids, task_id)
-    settle_exit_reviews(
-        store, ids, task_id, max_attempts=kernel._max_attempts, evidence=evidence,
-    )
+    with defer_port_disk_exports(store, evidence, ids):
+        settle_exit_reviews(
+            store, ids, task_id, max_attempts=kernel._max_attempts, evidence=evidence,
+        )
     if deployment is not None and deployment.contract(task_id) is not None:
         dep_res = deployment(task_id, 'deploy')
         if dep_res.get('status') == 'ready':
@@ -1673,6 +1681,9 @@ def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: 
                 for row in store.list_pending_work_orders(task_id)
             )
             if not pending_ready and not kernel.has_active(task_id) and not kernel.has_pending_completions(task_id):
+                if kernel.has_startup_retry(task_id):
+                    kernel.wait_for_activity(task_id)
+                    continue
                 break
             outcome = kernel.run_round(task_id)
             if hasattr(conductor, '_check_and_pause_on_quota_exhaustion') and conductor._check_and_pause_on_quota_exhaustion(task_id):
@@ -1682,7 +1693,7 @@ def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: 
                 store, ids, task_id, now=kernel._clock.now(), provider_id=provider_id,
             )
             if not outcome.dispatched and not outcome.completed:
-                if kernel.has_active(task_id):
+                if kernel.has_active(task_id) or outcome.scheduling_wait or kernel.has_startup_retry(task_id):
                     kernel.wait_for_activity(task_id)
                 else:
                     break
@@ -1738,24 +1749,41 @@ def publish_dag_final_outputs(*, store, evidence, ids, task_id: str, cleanup: di
     blocking_unpublished = blocking_packaging_diagnostics(
         (findings_doc or {}).get('unpublished_rows') or ()
     )
-    with store.transaction() as tx:
-        should_project_final = (
-            findings_doc is not None
-            and (
-                reg is not None
-                or int(findings_doc.get('finding_count', 0)) > 0
-                or bool(blocking_unpublished)
-            )
+    should_project_final = (
+        findings_doc is not None
+        and (
+            reg is not None
+            or int(findings_doc.get('finding_count', 0)) > 0
+            or bool(blocking_unpublished)
         )
+    )
+    pre_final_payload = None
+    pre_final_basis = None
+    if should_project_final:
+        from plumb.kernel.publication_status import publication_source_basis
+
+        pre_final_basis = publication_source_basis(store, task_id)
+        pre_final_payload = _compute_host_final_output_payload(
+            store,
+            task_id,
+            registered=reg is not None,
+            finding_count=int(findings_doc.get('finding_count', 0)),
+            blocking_unpublished=blocking_unpublished,
+        )
+    with store.transaction(label='dag.publish_final_outputs') as tx:
         if should_project_final:
-            _publish_host_final_output(
-                tx,
-                ids,
-                task_id,
-                registered=reg is not None,
-                finding_count=int(findings_doc.get('finding_count', 0)),
-                blocking_unpublished=blocking_unpublished,
-            )
+            from plumb.kernel.publication_status import publication_source_basis
+
+            payload = pre_final_payload
+            if payload is None or publication_source_basis(tx, task_id) != pre_final_basis:
+                payload = _compute_host_final_output_payload(
+                    tx,
+                    task_id,
+                    registered=reg is not None,
+                    finding_count=int(findings_doc.get('finding_count', 0)),
+                    blocking_unpublished=blocking_unpublished,
+                )
+            _record_host_final_output_event(tx, ids, task_id, payload)
 
         from plumb.workflow.report_cleanup import recorded_cleanup
 
@@ -1806,15 +1834,14 @@ def _publish_task_findings(store, evidence, ids, task_id, *, registered):
         return None
 
 
-def _publish_host_final_output(
+def _compute_host_final_output_payload(
     store,
-    ids,
     task_id,
     *,
     registered,
     finding_count: int = 0,
     blocking_unpublished: Sequence[dict] = (),
-):
+) -> dict:
     unpub_issue = ''
     if blocking_unpublished:
         reasons = '; '.join(
@@ -1841,12 +1868,34 @@ def _publish_host_final_output(
             status = 'failed'
         else:
             status = 'published' if not final_issue else ('failed' if registered else 'skipped')
+    return {'status': status, 'reason': final_issue, 'result': final_output}
+
+
+def _record_host_final_output_event(store, ids, task_id, payload: dict) -> None:
     prior = next(iter(reversed(store.list_events(task_id, kinds=(FINAL_OUTPUT_EVENT,)))), None)
-    payload = {'status': status, 'reason': final_issue, 'result': final_output}
     if prior is None or any(prior.get(key) != value for key, value in payload.items()):
         store.append_event(ids.mint('evt'), {
             'task_id': task_id, 'kind': FINAL_OUTPUT_EVENT, 'simulation': True, **payload,
         })
+
+
+def _publish_host_final_output(
+    store,
+    ids,
+    task_id,
+    *,
+    registered,
+    finding_count: int = 0,
+    blocking_unpublished: Sequence[dict] = (),
+):
+    payload = _compute_host_final_output_payload(
+        store,
+        task_id,
+        registered=registered,
+        finding_count=finding_count,
+        blocking_unpublished=blocking_unpublished,
+    )
+    _record_host_final_output_event(store, ids, task_id, payload)
 
 
 def read_dag_research(*, store, evidence, task_id: str) -> dict | None:

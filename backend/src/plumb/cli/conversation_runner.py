@@ -23,6 +23,7 @@ def run_conversation_prompt(terminal, prompt, criteria=(), *, already_normalized
             raise ValueError(tr('Prompt 不能为空。', 'Prompt must not be empty.'))
         prompt = parsed.text
     chat, transcript = ChatController(terminal), ScrollbackTranscript()
+    chat._oneshot_cli_mode = True
     try:
         chat.post(prompt, criteria)
         while True:
@@ -33,16 +34,30 @@ def run_conversation_prompt(terminal, prompt, criteria=(), *, already_normalized
             if text:
                 print(text, file=terminal.out, end='', flush=True)
             if _finished(chat):
-                failed = chat.conversation.get('response_status') == 'failed'
+                failed = (
+                    chat.conversation.get('response_status') == 'failed'
+                    or bool(chat.dialogue.error)
+                    or bool(chat.dialogue.retry_required and not chat.dialogue.has_fresh_input(chat.conversation))
+                    or bool(getattr(chat, 'summary_persist_error', None))
+                )
                 return 1 if failed or chat.run_error or chat.action_error or chat.exit_code or chat.authorization_action else 0
             time.sleep(0.1)
     finally:
         terminal.task_id = chat.task_id
         if chat.working or chat.dialogue.working:
-            chat.exit(source='terminal_return')
+            try:
+                chat.exit(source='terminal_return')
+            except Exception:
+                chat.detach_local_exit()
+            exit_deadline = time.monotonic() + 30.0
             while not chat.ready_to_exit:
+                if time.monotonic() >= exit_deadline:
+                    chat.detach_local_exit()
+                    break
                 chat.poll()
                 time.sleep(0.05)
+        if getattr(chat, 'force_detached_exit', False):
+            terminal._force_detached_exit = True
         if chat.exit_code:
             print(chat.exit_message, file=terminal.out, flush=True)
 
@@ -66,7 +81,14 @@ def _configuration(chat, terminal):
 
 
 def _finished(chat):
-    if chat.working or chat.dialogue.working or chat.requested_run or chat.pending is not None:
+    if (
+        chat.working
+        or chat.dialogue.working
+        or chat.requested_run
+        or chat.pending is not None
+        or getattr(chat, '_pending_run_finish', None) is not None
+        or getattr(chat, '_settlement_reconcile_needed', False)
+    ):
         return False
     view = chat.conversation
     failed = chat.dialogue.retry_required and not chat.dialogue.has_fresh_input(view)

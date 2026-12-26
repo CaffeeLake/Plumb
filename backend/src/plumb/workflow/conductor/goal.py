@@ -121,6 +121,12 @@ def run_to_acceptance(conductor, task_id):
     store, ids = conductor._store, conductor._ids
     try:
         while not execution_block_reason(store, task_id):
+            if hasattr(conductor, '_reconcile_planning_sessions') and conductor._reconcile_planning_sessions(task_id) is not None:
+                if hasattr(conductor, '_wait_for_plan_activity'):
+                    conductor._wait_for_plan_activity(task_id)
+                else:
+                    conductor._kernel.wait_for_activity(task_id)
+                continue
             if _prepare_iteration(conductor, task_id):
                 break
             if _dispatch_goal_work(conductor, task_id):
@@ -177,7 +183,10 @@ def _publish_after_goal(conductor, task_id):
 def _continue_after_plan(conductor, task_id, plan, report):
     store, kernel = conductor._store, conductor._kernel
     if plan.waiting:
-        kernel.wait_for_activity(task_id)
+        if hasattr(conductor, '_wait_for_plan_activity'):
+            conductor._wait_for_plan_activity(task_id)
+        else:
+            kernel.wait_for_activity(task_id)
         return True
     if plan.materialized:
         return True

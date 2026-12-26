@@ -69,6 +69,7 @@ _EN_PHASE_LABELS = {
     'rework': 'Needs Rework',
     'startup_retry': 'Startup Retry',
     'provider_retry': 'Rate-Limit Retry',
+    'storage_retry': 'DB Busy Retry',
     'format_repair': 'Format Repair',
     'format_repair_running': 'Repairing Format',
     'format_blocked': 'Format Blocked',
@@ -77,6 +78,8 @@ _EN_PHASE_LABELS = {
     'stage_recorded': 'Stage Recorded',
     'replaced': 'Superseded',
     'cleanup_pending': 'Awaiting Cleanup',
+    'settlement_busy_pending': 'Receipt Pending',
+    'halted': 'Task Halted',
     'waiting': 'Waiting',
     'external_input': 'Input Needed',
     'blocked': 'Blocked',
@@ -195,13 +198,17 @@ def _role(agent, work):
 
 
 def _wait_reason(work, state, *, waiting_by_work=None):
+    from plumb.contracts.card_copy import translate_system_text
+
     if work.get('wait_reason'):
-        return work['wait_reason']
+        return translate_system_text(work['wait_reason'])
     work_id = work.get('work_order_id')
     if waiting_by_work is not None:
-        return waiting_by_work.get(work_id, '') if work_id is not None else ''
+        raw = waiting_by_work.get(work_id, '') if work_id is not None else ''
+        return translate_system_text(raw) if raw else ''
     waiting = state.get('scheduling', {}).get('waiting', ())
-    return next((row.get('reason', '') for row in waiting if row.get('work_order_id') == work_id), '')
+    raw = next((row.get('reason', '') for row in waiting if row.get('work_order_id') == work_id), '')
+    return translate_system_text(raw) if raw else ''
 
 
 def _action_pair(agent, entries, phase, *, transcript=None) -> tuple[str, str]:

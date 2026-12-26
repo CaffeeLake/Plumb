@@ -211,7 +211,81 @@ def _source_delivery(store, source):
                  if row.get('delivery_id') == source['delivery_id']), None)
 
 
+from plumb.kernel.store import active_tx_repo as _active_tx_repo
+
+MATERIAL_INDICES_COLLECTION = 'product_material_indices'
+
+
+def _load_db_material_index_doc(store, product_id: str) -> dict | None:
+    repo = getattr(store, '_repo', None)
+    load_fn = getattr(repo, 'load', None)
+    if not callable(load_fn):
+        return None
+    loaded = load_fn(MATERIAL_INDICES_COLLECTION, product_id)
+    if (
+        isinstance(loaded, tuple)
+        and len(loaded) == 2
+        and isinstance(loaded[0], dict)
+        and isinstance(loaded[0].get('document'), dict)
+    ):
+        return loaded[0]['document']
+    return None
+
+
+def _flush_material_index_files_locked(
+    root: Path,
+    *,
+    root_repo=None,
+    product_id: str,
+    fallback_doc: dict,
+    fallback_json: bytes,
+) -> None:
+    from plumb.kernel.validated_vulnerability_registry import atomic_replace_bytes, locked_file_section
+
+    lock_file = root / '.material_index.flush.lock'
+    index_file = root / PUBLISHED_INDEX_NAME
+    md_file = root / 'INDEX.md'
+    with locked_file_section(lock_file):
+        doc = fallback_doc
+        json_bytes = fallback_json
+        if root_repo is not None and callable(getattr(root_repo, 'load', None)):
+            latest = root_repo.load(MATERIAL_INDICES_COLLECTION, product_id)
+            if (
+                isinstance(latest, tuple)
+                and len(latest) == 2
+                and isinstance(latest[0], dict)
+                and isinstance(latest[0].get('document'), dict)
+            ):
+                doc = latest[0]['document']
+                json_bytes = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
+        md_bytes = render_material_index_markdown(doc).encode('utf-8')
+        if not index_file.is_file() or index_file.read_bytes() != json_bytes:
+            atomic_replace_bytes(index_file, json_bytes)
+        if not md_file.is_file() or md_file.read_bytes() != md_bytes:
+            atomic_replace_bytes(md_file, md_bytes)
+
+
+def _maybe_self_heal_material_index_disk(store, product_id: str, doc: dict, serialized: bytes) -> None:
+    sessions_root = getattr(store, 'sessions_root', None)
+    if not sessions_root or _active_tx_repo(store) is not None:
+        return
+    repo = getattr(store, '_repo', None)
+    root_repo = (getattr(repo, '_parent_repo', None) or repo) if repo is not None else None
+    root = Path(sessions_root) / product_id / 'materials'
+    try:
+        _flush_material_index_files_locked(
+            root, root_repo=root_repo, product_id=product_id, fallback_doc=doc, fallback_json=serialized,
+        )
+    except OSError:
+        pass
+
+
 def read_product_material_index(store, product_id):
+    doc = _load_db_material_index_doc(store, product_id)
+    if doc is not None:
+        serialized = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
+        _maybe_self_heal_material_index_disk(store, product_id, doc, serialized)
+        return doc
     path = Path(store.sessions_root) / product_id / 'materials' / PUBLISHED_INDEX_NAME
     if not path.is_file():
         return None
@@ -220,16 +294,14 @@ def read_product_material_index(store, product_id):
 
 def publish_product_material_index_document(
     document, *, sessions_root, product_id, task_id='', work_order_id='', session_id='',
-    delivery_id='', source='lead_plan',
+    delivery_id='', source='lead_plan', store=None,
 ):
     """Validate and atomically publish a Lead-provided product material index."""
     if problem := product_material_index_problem(document, product_id):
         raise ValueError(problem)
     root = Path(sessions_root) / product_id / 'materials'
     data = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
-    _write(root / 'index.json', data)
-    _write(root / 'INDEX.md', render_material_index_markdown(document).encode('utf-8'))
-    return {
+    receipt = {
         'kind': 'product_material_index_updated',
         'product_id': product_id,
         'task_id': task_id,
@@ -241,6 +313,30 @@ def publish_product_material_index_document(
         'markdown_path': str((root / 'INDEX.md').resolve()),
         'source': source,
     }
+
+    repo = getattr(store, '_repo', None) if store is not None else None
+    root_repo = (getattr(repo, '_parent_repo', None) or repo) if repo is not None else None
+
+    def _flush_to_disk():
+        _flush_material_index_files_locked(
+            root, root_repo=root_repo, product_id=product_id, fallback_doc=document, fallback_json=data,
+        )
+
+    if repo is not None and callable(getattr(repo, 'load', None)) and callable(getattr(repo, 'save', None)):
+        existing = repo.load(MATERIAL_INDICES_COLLECTION, product_id)
+        prev_rev = existing[1] if (isinstance(existing, tuple) and len(existing) == 2 and isinstance(existing[1], int)) else 0
+        repo.save(
+            MATERIAL_INDICES_COLLECTION,
+            product_id,
+            {'product_id': product_id, 'document': document, 'receipt': receipt},
+            prev_rev,
+        )
+    tx_repo = _active_tx_repo(store) if store is not None else None
+    if tx_repo is not None:
+        tx_repo.register_post_commit(('product_material_index', str(root.resolve())), _flush_to_disk)
+    else:
+        _flush_to_disk()
+    return receipt
 
 
 def publish_product_material_index(evidence, *, store, sessions_root, product_id, delivery):
@@ -262,7 +358,7 @@ def publish_product_material_index(evidence, *, store, sessions_root, product_id
         document, sessions_root=sessions_root, product_id=product_id,
         task_id=task_id, work_order_id=delivery.get('work_order_id', ''),
         session_id=delivery.get('session_id', ''), delivery_id=delivery.get('delivery_id', ''),
-        source='conductor_artifact',
+        source='conductor_artifact', store=store,
     )
 
 
@@ -488,13 +584,15 @@ def prepare_product_material_index_context(work, store, directory, *, evidence):
         destination_root.mkdir(parents=True, exist_ok=True)
         return _write_validated_vulnerability_registry_context(
             work, product_id, store.sessions_root, destination_root,
+            store=store, evidence=evidence,
         )
     index_file = Path(store.sessions_root) / product_id / 'materials' / PUBLISHED_INDEX_NAME
-    if has_port_bus(store, work.task_id) and not index_file.is_file():
+    if has_port_bus(store, work.task_id) and not index_file.is_file() and _load_db_material_index_doc(store, product_id) is None:
         destination_root = Path(directory) / 'context' / 'product_material_index'
         destination_root.mkdir(parents=True, exist_ok=True)
         return _write_validated_vulnerability_registry_context(
             work, product_id, store.sessions_root, destination_root,
+            store=store, evidence=evidence,
         )
     document, content = _read_work_material_index(work, store, evidence)
     _validate_runtime_environment(work, document)
@@ -518,7 +616,8 @@ def prepare_product_material_index_context(work, store, directory, *, evidence):
             destination_root, static_baselines, store, evidence)
     product_id = store.load_task(work.task_id).record.product_id
     validated_registry_context = _write_validated_vulnerability_registry_context(
-        work, product_id, store.sessions_root, destination_root)
+        work, product_id, store.sessions_root, destination_root,
+        store=store, evidence=evidence)
     return _material_index_directive() + baseline_context + runtime_context + validated_registry_context
 
 
@@ -556,6 +655,13 @@ def _read_consumer_index(work, store):
     if task is None:
         raise ValueError(f'Cannot resolve product materials index for missing task {work.task_id!r}.')
     product_id = task.record.product_id
+    db_doc = _load_db_material_index_doc(store, product_id)
+    if db_doc is not None:
+        content = json.dumps(db_doc, ensure_ascii=False, indent=2, sort_keys=True)
+        if problem := product_material_index_provenance_problem(db_doc, store, product_id):
+            raise ValueError(f'Product materials index provenance is invalid: {problem}')
+        _maybe_self_heal_material_index_disk(store, product_id, db_doc, content.encode('utf-8'))
+        return db_doc, content
     index_path = Path(store.sessions_root) / product_id / 'materials' / PUBLISHED_INDEX_NAME
     if not index_path.is_file():
         raise ProductMaterialIndexMissing(
@@ -597,16 +703,122 @@ def _write_runtime_environment_context(destination_root, rows, store, evidence):
     )
 
 
-def _write_validated_vulnerability_registry_context(work, product_id, sessions_root, destination_root):
+def _has_db_published_vuln_registry(store, task_id: str, product_id: str) -> tuple[bool, list[dict] | None, bool]:
+    repo = getattr(store, '_repo', None) if store is not None else None
+    if repo is None:
+        return False, None, False
+    from plumb.contracts.io_registry import PortType
+    from plumb.kernel.port_bus import list_packets
+    from plumb.kernel.port_publication import has_port_bus
+    from plumb.kernel.validated_vulnerability_registry import (
+        REGISTRY_COLLECTION,
+        accepted_registry_delivery_basis,
+    )
+
+    load_fn = getattr(repo, 'load', None)
+    if callable(load_fn):
+        loaded = load_fn(REGISTRY_COLLECTION, product_id)
+        if isinstance(loaded, tuple) and len(loaded) == 2 and isinstance(loaded[0], dict):
+            doc = loaded[0]
+            scheduled = bool(doc.get('publication_scheduled'))
+            if isinstance(doc.get('rows'), list):
+                return True, doc['rows'], scheduled
+            if scheduled:
+                return True, None, True
+    if task_id:
+        try:
+            if list_packets(store, task_id, port_type=PortType.VALIDATED_VULN_REGISTRY):
+                return True, None, False
+        except Exception:
+            pass
+        try:
+            if store.list_events(task_id, kinds=('validated_vulnerability_registry_updated',)):
+                return True, None, False
+        except Exception:
+            pass
+        try:
+            if has_port_bus(store, task_id) and accepted_registry_delivery_basis(store, product_id):
+                return True, None, True
+        except Exception:
+            pass
+    return False, None, False
+
+
+def _write_validated_vulnerability_registry_context(
+    work, product_id, sessions_root, destination_root, *, store=None, evidence=None,
+):
     """Copy and require the host-owned verified-vulnerability registry for chain consumers."""
     from plumb.kernel.validated_vulnerability_registry import (
-        REGISTRY_NAME, read_validated_vulnerability_registry, registry_path,
+        REGISTRY_COLLECTION,
+        REGISTRY_NAME,
+        atomic_replace_bytes,
+        build_validated_vulnerability_registry,
+        locked_file_section,
+        read_validated_vulnerability_registry,
+        registry_path,
+        render_validated_vulnerability_registry_bytes,
         requires_validated_vulnerability_registry,
     )
 
     if not requires_validated_vulnerability_registry(work):
         return ''
     source = registry_path(sessions_root, product_id)
+    task_id = getattr(work, 'task_id', '')
+    db_published, cached_rows, needs_reconcile = _has_db_published_vuln_registry(
+        store, task_id, product_id,
+    )
+    if db_published and store is not None:
+        if _active_tx_repo(store) is None and evidence is not None and (needs_reconcile or cached_rows is None):
+            from plumb.kernel.port_publication import reconcile_deferred_port_publications
+
+            reconcile_deferred_port_publications(
+                store, evidence, ids=None, task_id=task_id, product_id=product_id,
+            )
+            _, cached_rows, _ = _has_db_published_vuln_registry(store, task_id, product_id)
+        rows = cached_rows
+        if rows is None and evidence is not None:
+            try:
+                rows = build_validated_vulnerability_registry(store, evidence, product_id=product_id)
+            except Exception:
+                rows = cached_rows
+        elif evidence is not None and needs_reconcile:
+            try:
+                rows = build_validated_vulnerability_registry(store, evidence, product_id=product_id)
+            except Exception:
+                rows = cached_rows
+        if rows is not None:
+            raw_bytes = render_validated_vulnerability_registry_bytes(rows)
+            if sessions_root and _active_tx_repo(store) is None:
+                repo = getattr(store, '_repo', None)
+                root_repo = (getattr(repo, '_parent_repo', None) or repo) if repo is not None else None
+                lock_file = source.parent / f'.{source.name}.flush.lock'
+                try:
+                    with locked_file_section(lock_file):
+                        target_bytes = raw_bytes
+                        if root_repo is not None and callable(getattr(root_repo, 'load', None)):
+                            latest = root_repo.load(REGISTRY_COLLECTION, product_id)
+                            if (
+                                isinstance(latest, tuple)
+                                and len(latest) == 2
+                                and isinstance(latest[0], dict)
+                                and isinstance(latest[0].get('rows'), list)
+                            ):
+                                target_bytes = render_validated_vulnerability_registry_bytes(latest[0]['rows'])
+                        if not source.is_file() or source.read_bytes() != target_bytes:
+                            atomic_replace_bytes(source, target_bytes)
+                        raw_bytes = target_bytes
+                except OSError:
+                    pass
+            destination = destination_root / REGISTRY_NAME
+            destination.write_bytes(raw_bytes)
+            return (
+                f'\nValidated vulnerability registry is a kernel-enforced mandatory input. '
+                f'\nRead context/product_material_index/{REGISTRY_NAME} before any chain construction. '
+                f'\nUse only row_state=active and chain_readiness=ready rows as verified nodes. '
+                f'\nRows carrying superseded or withdrawn state must not be upgraded without a new accepted dynamic verdict. '
+                f'\nDo not infer or extend a vulnerability from a non-active row; route the missing or re-verification need '
+                'to kernel acceptance as a gap.\n'
+            )
     if not source.is_file():
         raise ValueError(
             f'validated_vulnerability_registry is missing for {product_id!r}; the host must '

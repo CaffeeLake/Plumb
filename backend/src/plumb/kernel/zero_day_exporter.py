@@ -154,6 +154,42 @@ def export_zero_day_outputs(
     task = stored_task.record
     product_id = task.product_id
     root = zero_day_output_root(output_root, store=store, task_id=task_id)
+    if not root.exists():
+        preview = _export_zero_day_outputs_locked(
+            store=store,
+            evidence=evidence,
+            task_id=task_id,
+            task=task,
+            product_id=product_id,
+            root=root,
+            require_blind_replay=require_blind_replay,
+            dry_run_when_uncreated=True,
+        )
+        if preview is not None:
+            return preview
+    with _zero_day_lock(root):
+        return _export_zero_day_outputs_locked(
+            store=store,
+            evidence=evidence,
+            task_id=task_id,
+            task=task,
+            product_id=product_id,
+            root=root,
+            require_blind_replay=require_blind_replay,
+        )
+
+
+def _export_zero_day_outputs_locked(
+    *,
+    store,
+    evidence,
+    task_id: str,
+    task,
+    product_id: str,
+    root: Path,
+    require_blind_replay: bool,
+    dry_run_when_uncreated: bool = False,
+) -> dict | None:
     view_store = _AcceptedOrderViewStore(store)
 
     findings_doc = _refresh_or_read_internal_findings(view_store, evidence, task_id, product_id)
@@ -267,6 +303,8 @@ def export_zero_day_outputs(
         })
 
     if not verified_candidates and not index_exists:
+        if dry_run_when_uncreated and root.exists():
+            return None
         return {
             'schema': ZERO_DAY_SCHEMA,
             'task_id': task_id,
@@ -287,72 +325,74 @@ def export_zero_day_outputs(
             'retracted_findings': [],
         }
 
+    if dry_run_when_uncreated:
+        return None
+
     published: list[dict] = []
     newly_exported: list[dict] = []
     retracted_now: list[dict] = []
 
-    with _zero_day_lock(root):
-        catalog = _load_catalog(root)
-        retracted_now = _reconcile_retractions_locked(
+    catalog = _load_catalog(root)
+    retracted_now = _reconcile_retractions_locked(
+        root=root,
+        store=store,
+        task_id=task_id,
+        catalog=catalog,
+        active_keys={(c['chain_id'], c['poc_id']) for c in verified_candidates},
+        vetoed_identities=vetoed_identities,
+        validator_records=validator_records,
+        falsifier_negatives=falsifier_negatives,
+    )
+
+    for candidate in verified_candidates:
+        vul_name = _resolve_vul_name_locked(
+            catalog=catalog,
+            task_id=task_id,
+            product_name=product_name,
+            version=version,
+            candidate=candidate,
+        )
+        destination, created_now = _stage_and_publish_zero_day(
             root=root,
+            product_name=product_name,
+            version=version,
+            vul_name=vul_name,
+            candidate=candidate,
+        )
+        resolved_dir = str(destination.resolve())
+        record = {
+            'task_id': task_id,
+            'product_id': product_id,
+            'product_name': product_name,
+            'product_version': version,
+            'vul_name': vul_name,
+            'chain_id': candidate['chain_id'],
+            'poc_id': candidate['poc_id'],
+            'family_id': candidate['family_id'],
+            'auth_mode': 'unauth_rce',
+            'category': 'unauthenticated_remote_code_execution',
+            'poc_sha256': candidate['poc_sha256'],
+            'directory_path': resolved_dir,
+            'poc_path': str((destination / 'poc.py').resolve()),
+            'markdown_path': str((destination / f'{vul_name}.md').resolve()),
+            'evidence_dir': str((destination / 'evidence').resolve()),
+            'tracked_points': candidate['tracked_points'],
+            'source_delivery_ids': candidate['source_delivery_ids'],
+            'source_work_order_ids': candidate['source_work_order_ids'],
+        }
+        published.append(record)
+        if created_now:
+            newly_exported.append(record)
+        _upsert_catalog_finding(catalog, record)
+        _sync_ledger_exported(
             store=store,
             task_id=task_id,
-            catalog=catalog,
-            active_keys={(c['chain_id'], c['poc_id']) for c in verified_candidates},
-            vetoed_identities=vetoed_identities,
-            validator_records=validator_records,
-            falsifier_negatives=falsifier_negatives,
+            ref_tuples=candidate['ref_tuples'],
+            directory_path=resolved_dir,
+            vul_name=vul_name,
         )
 
-        for candidate in verified_candidates:
-            vul_name = _resolve_vul_name_locked(
-                catalog=catalog,
-                task_id=task_id,
-                product_name=product_name,
-                version=version,
-                candidate=candidate,
-            )
-            destination, created_now = _stage_and_publish_zero_day(
-                root=root,
-                product_name=product_name,
-                version=version,
-                vul_name=vul_name,
-                candidate=candidate,
-            )
-            resolved_dir = str(destination.resolve())
-            record = {
-                'task_id': task_id,
-                'product_id': product_id,
-                'product_name': product_name,
-                'product_version': version,
-                'vul_name': vul_name,
-                'chain_id': candidate['chain_id'],
-                'poc_id': candidate['poc_id'],
-                'family_id': candidate['family_id'],
-                'auth_mode': 'unauth_rce',
-                'category': 'unauthenticated_remote_code_execution',
-                'poc_sha256': candidate['poc_sha256'],
-                'directory_path': resolved_dir,
-                'poc_path': str((destination / 'poc.py').resolve()),
-                'markdown_path': str((destination / f'{vul_name}.md').resolve()),
-                'evidence_dir': str((destination / 'evidence').resolve()),
-                'tracked_points': candidate['tracked_points'],
-                'source_delivery_ids': candidate['source_delivery_ids'],
-                'source_work_order_ids': candidate['source_work_order_ids'],
-            }
-            published.append(record)
-            if created_now:
-                newly_exported.append(record)
-            _upsert_catalog_finding(catalog, record)
-            _sync_ledger_exported(
-                store=store,
-                task_id=task_id,
-                ref_tuples=candidate['ref_tuples'],
-                directory_path=resolved_dir,
-                vul_name=vul_name,
-            )
-
-        _write_catalog_locked(root, catalog)
+    _write_catalog_locked(root, catalog)
 
     return {
         'schema': ZERO_DAY_SCHEMA,

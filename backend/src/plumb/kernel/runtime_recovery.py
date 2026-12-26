@@ -12,8 +12,11 @@ from plumb.kernel.runtime_failures import (
 from plumb.kernel.store import Stored
 from plumb.persistence.provider_cooldown import (
     COLLECTION as COOLDOWN_COLLECTION,
+    _UNSET,
     clear_quota_circuit,
     quota_circuit_status,
+    resolve_task_provider_id,
+    task_has_explicit_provider_context,
 )
 from plumb.persistence.session_runtime import SessionRuntime
 from plumb.contracts.provider_error import (
@@ -26,13 +29,32 @@ from plumb.kernel.retry_receipts import recovery_blocker
 DEDUP_AUTO_VERIFY_REASON = 'Deduplicated duplicate auto_verify work order on recovery'
 
 
-def recover_startup_failures(store, evidence, task_id, now, *, explicit_resume: bool = False, ids=None):
+def recover_startup_failures(
+    store,
+    evidence,
+    task_id,
+    now,
+    *,
+    explicit_resume: bool = False,
+    ids=None,
+    configured_provider_id: str | None = None,
+    baseline_workspace_provider_id=_UNSET,
+    baseline_env_provider_id=_UNSET,
+):
     from plumb.kernel.work_replacement import (
         reconcile_settled_env_work,
         reconcile_settled_prober_micro_batches,
     )
 
-    _reconcile_quota_circuits(store, task_id, now, explicit_resume=explicit_resume)
+    _reconcile_quota_circuits(
+        store,
+        task_id,
+        now,
+        explicit_resume=explicit_resume,
+        configured_provider_id=configured_provider_id,
+        baseline_workspace_provider_id=baseline_workspace_provider_id,
+        baseline_env_provider_id=baseline_env_provider_id,
+    )
     reconcile_settled_prober_micro_batches(store, ids, task_id)
     reconcile_settled_env_work(store, ids, task_id)
     _deduplicate_auto_verify_work_orders(store, task_id)
@@ -61,17 +83,48 @@ def recover_startup_failures(store, evidence, task_id, now, *, explicit_resume: 
             rearm_retry(store, task_id, None, now)
 
 
-def _reconcile_quota_circuits(store, task_id, now, *, explicit_resume: bool = False):
-    """Clear expired quota circuits (or any active circuit on explicit operator resume)."""
+def _reconcile_quota_circuits(
+    store,
+    task_id,
+    now,
+    *,
+    explicit_resume: bool = False,
+    configured_provider_id: str | None = None,
+    baseline_workspace_provider_id=_UNSET,
+    baseline_env_provider_id=_UNSET,
+):
+    """Clear expired quota circuits (and only this task's effective provider circuit on explicit operator resume)."""
     if not hasattr(store, '_repo'):
         return
+    target_pid = (
+        resolve_task_provider_id(
+            store,
+            task_id,
+            default_provider_id=_runtime_provider_id(),
+            configured_provider_id=configured_provider_id,
+            baseline_workspace_provider_id=baseline_workspace_provider_id,
+            baseline_env_provider_id=baseline_env_provider_id,
+        )
+        if (explicit_resume and task_id)
+        else None
+    )
+    active_rows = []
     for provider_id, body, _rev in store._repo.list_collection(COOLDOWN_COLLECTION):
         if not isinstance(body, dict):
             continue
         until = body.get('quota_exhausted_until')
         if not isinstance(until, (int, float)) or until <= 0:
             continue
-        if explicit_resume or until <= now:
+        active_rows.append((provider_id, body, float(until)))
+    # Only a legacy workspace with no provider selection can infer it from a lone anonymous row.
+    if target_pid == 'default' and len(active_rows) == 1:
+        provider_id, body, _ = active_rows[0]
+        if not body.get('quota_source_task_id') and not task_has_explicit_provider_context(
+            store, task_id, configured_provider_id=configured_provider_id,
+        ):
+            target_pid = provider_id
+    for provider_id, _, until in active_rows:
+        if until <= now or provider_id == target_pid:
             clear_quota_circuit(store, provider_id)
 
 
@@ -165,18 +218,17 @@ def _active_task_provider_id(store, task_id: str | None) -> str | None:
 def _quota_blocked(store, failure, now, *, explicit_resume: bool = False) -> bool:
     if explicit_resume or now is None or not hasattr(store, '_repo'):
         return False
-    active_pid = _active_task_provider_id(store, failure.get('task_id'))
     failure_pid = _failure_provider_id(store, failure)
-    # If operator switched the task's active provider (via scheduling_demands or PLUMB_CODEX_PROVIDER), unblock immediately!
-    if active_pid:
-        effective_pid = active_pid if active_pid != failure_pid else failure_pid
+    tid = failure.get('task_id')
+    if tid:
+        effective_pid = resolve_task_provider_id(
+            store,
+            str(tid),
+            default_provider_id=_runtime_provider_id(),
+            fault_provider_id=failure_pid,
+        )
         return quota_circuit_status(store, effective_pid, now) is not None
-    runtime_pid = _runtime_provider_id()
-    if quota_circuit_status(store, failure_pid, now) is not None:
-        return True
-    if runtime_pid != failure_pid and quota_circuit_status(store, runtime_pid, now) is not None:
-        return True
-    return False
+    return quota_circuit_status(store, failure_pid, now) is not None
 
 
 def _retry_slot_available(state):
@@ -193,6 +245,8 @@ def rearm_work_failure(store, stored, failure, now):
     waiting = (
         'provider_retry'
         if (rate_limit_failure(failure) or provider_transport_failure(failure) or quota_exhausted_failure(failure))
+        else 'storage_retry'
+        if failure.get('error_kind') == 'repository_busy'
         else 'startup_retry'
     )
     updated = replace(work, status=statuses.PENDING, waiting_for=waiting,
@@ -216,6 +270,8 @@ def _recoverable_failure(store, failure, work=None, *, now=None, explicit_resume
     # Recovery already verified process/resource cleanup. A completed rate-limited turn
     # resumes its Agent and preserves completed tool receipts rather than replaying effects.
     if rate_limit_failure(failure):
+        return failure.get('cleanup_confirmed') is True or failure.get('recovery_cleanup_confirmed') is True
+    if failure.get('error_kind') == 'repository_busy':
         return failure.get('cleanup_confirmed') is True or failure.get('recovery_cleanup_confirmed') is True
     if failure.get('error_kind') == 'executor_config_invalid':
         if not explicit_resume:
@@ -361,12 +417,16 @@ def _recoverable_startup(failure):
 
 def _current_failure(store, evidence, work, now):
     state = retry_state(store, work.task_id, work)
-    if state and state['attempt'] == work.attempts:
+    if state and not state.get('resolved') and state['attempt'] == work.attempts:
         # Older failure rows predate structured transport classification. Read-only historical
         # recovery must derive its semantics from persisted executor diagnostics, not from text.
         return _with_runtime_diagnostic(evidence, state)
-    sessions = [row for _, row, _ in store._repo.list_collection('sessions')
-                if row['work_order_id'] == work.work_order_id]
+    sessions = [
+        row for _, row, _ in store._repo.list_collection(
+            'sessions', task_id=work.task_id, work_order_id=work.work_order_id,
+        )
+        if row.get('work_order_id') == work.work_order_id
+    ]
     if not sessions:
         return None
     # Session ids are minted monotonically. A previous attempt's timeout cannot resurrect a

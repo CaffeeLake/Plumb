@@ -5,12 +5,14 @@ import fcntl
 import json
 import os
 import re
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from plumb.contracts import Evidence
+from plumb.persistence.session_resources import pending_session_resources
 from plumb.persistence.source_runtime import RuntimeBusy
 
 # ``{session_id}-process-stream-{seq}`` frame receipts written while codex runs.
@@ -193,45 +195,51 @@ def peek_jsonl_eof_seq(stream_path: Path, *, st=None) -> int:
         return 0
 
 
-def read_jsonl_frames(stream_path: Path, initial_seq: int, *, st=None) -> tuple[list[tuple[int, dict]], int]:
-    """Incrementally read JSONL stream frames past ``initial_seq`` using byte-offset cursors."""
+def _read_jsonl_frames_with_status(
+    stream_path: Path, initial_seq: int, *, st=None,
+) -> tuple[list[tuple[int, dict]], int, bool]:
+    """Incrementally read JSONL stream frames and report whether the file was cleanly drained to EOF."""
     if st is None:
         try:
             st = os.stat(stream_path, follow_symlinks=False)
+        except FileNotFoundError:
+            return [], initial_seq, True
         except OSError:
-            return [], initial_seq
+            return [], initial_seq, False
     path_str = str(stream_path)
     ino, size, mtime_ns = st.st_ino, st.st_size, st.st_mtime_ns
     if size == 0:
-        return [], initial_seq
+        return [], initial_seq, True
     start_offset = 0
     with _CACHE_LOCK:
         eof = _JSONL_EOF_CACHE.get(path_str)
         if eof is not None:
             eof_seq, eof_offset, eof_ino, eof_mtime = eof
             if eof_ino == ino and eof_offset == size and eof_mtime == mtime_ns and initial_seq >= eof_seq:
-                return [], initial_seq
+                return [], initial_seq, True
         cached = _JSONL_OFFSET_CACHE.get((path_str, initial_seq))
         if cached is not None and cached[1] == ino and cached[0] <= size:
             start_offset = cached[0]
             if start_offset == size:
-                return [], initial_seq
+                return [], initial_seq, True
         elif eof is not None and eof[2] == ino and initial_seq == eof[0] and eof[1] <= size:
             start_offset = eof[1]
     try:
         descriptor = os.open(stream_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return [], initial_seq, True
     except OSError:
-        return [], initial_seq
+        return [], initial_seq, False
     try:
         with os.fdopen(descriptor, 'rb') as source:
             if start_offset > 0:
                 source.seek(start_offset)
             raw = source.read()
     except OSError:
-        return [], initial_seq
+        return [], initial_seq, False
     last_newline = raw.rfind(b'\n')
     if last_newline < 0:
-        return [], initial_seq
+        return [], initial_seq, False
     complete = raw[:last_newline + 1]
     new_offset = start_offset + len(complete)
     records = []
@@ -252,18 +260,39 @@ def read_jsonl_frames(stream_path: Path, initial_seq: int, *, st=None) -> tuple[
             max_seq = seq
         if seq > initial_seq:
             records.append((seq, body))
+    drained = new_offset == size
     with _CACHE_LOCK:
         _cache_put(_JSONL_OFFSET_CACHE, (path_str, max_seq), (new_offset, ino), _MAX_OFFSET_CACHE)
-        if new_offset == size:
+        if drained:
             _cache_put(_JSONL_EOF_CACHE, path_str, (max_seq, new_offset, ino, mtime_ns), _MAX_EOF_CACHE)
+    return records, max_seq, drained
+
+
+def read_jsonl_frames(stream_path: Path, initial_seq: int, *, st=None) -> tuple[list[tuple[int, dict]], int]:
+    """Incrementally read JSONL stream frames past ``initial_seq`` using byte-offset cursors."""
+    records, max_seq, _drained = _read_jsonl_frames_with_status(stream_path, initial_seq, st=st)
     return records, max_seq
 
 
-def legacy_stream_blobs(directory: Path, *, has_streams_dir: bool) -> dict[str, list[tuple[int, str]]]:
-    """Return cached legacy ``*-process-stream-*.blob`` entries keyed by session/turn ID."""
+def _evict_legacy_dir_cache(directory: Path) -> None:
+    with _CACHE_LOCK:
+        _LEGACY_DIR_CACHE.pop(str(directory), None)
+
+
+def legacy_stream_blobs(
+    directory: Path,
+    *,
+    has_streams_dir: bool,
+    scan_status_out: dict | None = None,
+) -> dict[str, tuple[tuple[int, str], ...]]:
+    """Return sorted legacy ``*-process-stream-*.blob`` entries keyed by session/turn ID."""
     try:
         dir_stat = os.stat(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
     except OSError:
+        if isinstance(scan_status_out, dict):
+            scan_status_out['dir_ok'] = False
         return {}
     key = str(directory)
     ino, mtime_ns = dir_stat.st_ino, dir_stat.st_mtime_ns
@@ -275,27 +304,84 @@ def legacy_stream_blobs(directory: Path, *, has_streams_dir: bool) -> dict[str, 
         ):
             _LEGACY_DIR_CACHE.move_to_end(key)
             return cached[3]
-    blobs: dict[str, list[tuple[int, str]]] = {}
+    raw_blobs: dict[str, dict[int, str]] = {}
     total_entries = 0
     try:
         with os.scandir(directory) as it:
             for entry in it:
                 total_entries += 1
                 name = entry.name
-                if '-process-stream-' not in name:
+                if '-process-stream-' not in name or not name.endswith('.blob') or entry.is_symlink():
                     continue
-                stem = name[:-len('.blob')] if name.endswith('.blob') else name
+                stem = name[:-len('.blob')]
+                if not _SAFE_ID.fullmatch(stem):
+                    continue
                 match = _STREAM_BLOB.match(stem)
                 if match is None:
                     continue
                 session_id, seq = match.group('session_id'), int(match.group('seq'))
-                blobs.setdefault(session_id, []).append((seq, stem))
-    except OSError:
+                raw_blobs.setdefault(session_id, {}).setdefault(seq, stem)
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    except OSError:
+        if isinstance(scan_status_out, dict):
+            scan_status_out['dir_ok'] = False
+        return {}
+    blobs: dict[str, tuple[tuple[int, str], ...]] = {
+        sid: tuple((seq, seq_map[seq]) for seq in sorted(seq_map))
+        for sid, seq_map in raw_blobs.items()
+    }
     frozen = has_streams_dir and total_entries >= 2000
-    with _CACHE_LOCK:
-        _cache_put(_LEGACY_DIR_CACHE, key, (mtime_ns, ino, frozen, blobs), _MAX_LEGACY_CACHE)
+    stable_mtime = False
+    if not frozen and abs(now_ns - mtime_ns) >= 50_000_000:
+        try:
+            post_stat = os.stat(directory)
+            stable_mtime = post_stat.st_ino == ino and post_stat.st_mtime_ns == mtime_ns
+        except OSError:
+            stable_mtime = False
+    if frozen or stable_mtime:
+        with _CACHE_LOCK:
+            _cache_put(_LEGACY_DIR_CACHE, key, (mtime_ns, ino, frozen, blobs), _MAX_LEGACY_CACHE)
     return blobs
+
+
+def read_legacy_frames(directory, session_id, rows, cutoff, read, *, undrained_out=None):
+    """A failed read can recover. Invalid bytes in a published, immutable blob cannot."""
+    from plumb.contracts.i18n import tr
+
+    wall = 0
+    for seq, identifier in rows:
+        if seq <= cutoff:
+            continue
+        try:
+            raw = read(identifier)
+        except (OSError, ValueError) as err:
+            if isinstance(err, FileNotFoundError):
+                # Re-enumerate next time in case a cached directory listing is stale.
+                _evict_legacy_dir_cache(directory)
+            if undrained_out is not None:
+                undrained_out.add(session_id)
+            break
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get('kind'), str)
+            or not isinstance(body.get('wall') or 0, (int, float))
+        ):
+            body = {
+                'item_id': f'stream-gap-{seq}', 'wall': wall,
+                'kind': 'error', 'event': 'stream_gap',
+                'text': tr(
+                    f'消息流 {session_id} 的第 {seq} 帧已损坏，已跳过该帧。',
+                    f'Skipped corrupt frame {seq} in stream {session_id}.',
+                ),
+            }
+        body['session_id'] = session_id
+        wall = body.get('wall') or wall
+        yield seq, body
 
 
 def _boot_id():
@@ -382,7 +468,9 @@ def fast_forward_stream_cursors(evidence, task_id: str, *, exclude_session_ids=(
     return cursors
 
 
-def stream_frames(evidence, task_id, cursors=None, *, only_session_ids=None):
+def stream_frames(
+    evidence, task_id, cursors=None, *, only_session_ids=None, undrained_out=None, scan_status_out=None,
+):
     """List live-stream frame receipts past the per-session cursors.
 
     Sequence numbers compare as integers (stream-10 outranks stream-2); frames return in
@@ -391,16 +479,72 @@ def stream_frames(evidence, task_id, cursors=None, *, only_session_ids=None):
     cursors = dict(cursors) if cursors else {}
     initial_cursors = dict(cursors)
     allowed = set(only_session_ids) if only_session_ids is not None else None
+    seen_sids: set[str] = set()
+    if isinstance(scan_status_out, dict):
+        scan_status_out['dir_ok'] = True
+        scan_status_out['seen_sids'] = seen_sids
     if evidence is None:  # a service built without an evidence root has no frames to list
         return [], cursors
     directory = evidence.root / task_id
-    if not directory.is_dir():
+    try:
+        dir_st = os.lstat(directory)
+    except (FileNotFoundError, NotADirectoryError):
         return [], cursors
+    except OSError:
+        if isinstance(scan_status_out, dict):
+            scan_status_out['dir_ok'] = False
+        if undrained_out is not None and allowed:
+            undrained_out.update(allowed)
+        return [], cursors
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return [], cursors
+
     emitted = []
     jsonl_sessions = set()
     streams_dir = directory / 'streams'
-    has_streams_dir = streams_dir.is_dir() and not streams_dir.is_symlink()
-    if has_streams_dir:
+    try:
+        streams_st = os.lstat(streams_dir)
+        has_streams_dir = stat.S_ISDIR(streams_st.st_mode) and not stat.S_ISLNK(streams_st.st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        has_streams_dir = False
+    except OSError:
+        has_streams_dir = False
+        if isinstance(scan_status_out, dict):
+            scan_status_out['dir_ok'] = False
+        if undrained_out is not None and allowed:
+            undrained_out.update(allowed)
+
+    if allowed is not None and not allowed:
+        return [], cursors
+    if has_streams_dir and allowed is not None:
+        for session_id in allowed:
+            file_path = streams_dir / f'{session_id}.jsonl'
+            try:
+                st = file_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                seen_sids.add(session_id)
+                if undrained_out is not None:
+                    undrained_out.add(session_id)
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            jsonl_sessions.add(session_id)
+            seen_sids.add(session_id)
+            initial_seq = initial_cursors.get(session_id, 0)
+            records, max_seq, drained = _read_jsonl_frames_with_status(file_path, initial_seq, st=st)
+            if not drained and undrained_out is not None:
+                undrained_out.add(session_id)
+            if max_seq > cursors.get(session_id, 0):
+                cursors[session_id] = max_seq
+            for seq, body in records:
+                emitted.append({'session_id': session_id, 'seq': seq, **{
+                    key: body[key] for key in _FRAME_FIELDS if key in body}})
+        if len(jsonl_sessions) == len(allowed):
+            emitted.sort(key=lambda frame: (frame.get('wall') or 0.0, frame['session_id'], frame['seq']))
+            return emitted, cursors
+    elif has_streams_dir:
         try:
             with os.scandir(streams_dir) as it:
                 for entry in it:
@@ -409,35 +553,50 @@ def stream_frames(evidence, task_id, cursors=None, *, only_session_ids=None):
                         continue
                     session_id = name[:-len('.jsonl')]
                     jsonl_sessions.add(session_id)
-                    if allowed is not None and session_id not in allowed:
-                        continue
+                    seen_sids.add(session_id)
                     try:
                         st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
                     except OSError:
+                        if undrained_out is not None:
+                            undrained_out.add(session_id)
                         continue
                     initial_seq = initial_cursors.get(session_id, 0)
-                    records, max_seq = read_jsonl_frames(Path(entry.path), initial_seq, st=st)
+                    records, max_seq, drained = _read_jsonl_frames_with_status(Path(entry.path), initial_seq, st=st)
+                    if not drained and undrained_out is not None:
+                        undrained_out.add(session_id)
                     if max_seq > cursors.get(session_id, 0):
                         cursors[session_id] = max_seq
                     for seq, body in records:
                         emitted.append({'session_id': session_id, 'seq': seq, **{
                             key: body[key] for key in _FRAME_FIELDS if key in body}})
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             pass
+        except OSError:
+            if isinstance(scan_status_out, dict):
+                scan_status_out['dir_ok'] = False
     # Backward compatibility: read legacy flat ``*-process-stream-*.blob`` files only when
     # that session does not have a JSONL stream log.
-    legacy = legacy_stream_blobs(directory, has_streams_dir=has_streams_dir)
+    legacy_scan = {'dir_ok': True}
+    legacy = legacy_stream_blobs(directory, has_streams_dir=has_streams_dir, scan_status_out=legacy_scan)
+    if not legacy_scan.get('dir_ok', True):
+        if isinstance(scan_status_out, dict):
+            scan_status_out['dir_ok'] = False
+        if undrained_out is not None and allowed:
+            undrained_out.update(allowed - jsonl_sessions)
     for session_id, rows in legacy.items():
         if session_id in jsonl_sessions:
             continue
+        seen_sids.add(session_id)
         if allowed is not None and session_id not in allowed:
             continue
         cutoff = initial_cursors.get(session_id, 0)
-        for seq, identifier in rows:
-            if seq <= cutoff:
-                continue
-            body = json.loads(evidence.read_bytes(task_id, identifier))
-            cursors[session_id] = max(cursors.get(session_id, 0), seq)
+        for seq, body in read_legacy_frames(
+            directory, session_id, rows, cutoff, lambda ident: evidence.read_bytes(task_id, ident),
+            undrained_out=undrained_out,
+        ):
+            cursors[session_id] = seq
             emitted.append({'session_id': session_id, 'seq': seq, **{
                 key: body[key] for key in _FRAME_FIELDS if key in body}})
     emitted.sort(key=lambda frame: (frame.get('wall') or 0.0, frame['session_id'], frame['seq']))
@@ -508,6 +667,18 @@ class SessionRuntime:
             simulation=True,
         )
 
+    def _snapshot_unconfirmed_external_ops(self) -> list[str] | None:
+        import sqlite3
+
+        bound_fn = getattr(self.evidence, 'bound_repository', None)
+        repo = bound_fn() if callable(bound_fn) else None
+        try:
+            pending = pending_session_resources(repo, self.task_id, self.session_id)
+        except (OSError, RuntimeBusy, sqlite3.Error):
+            # A busy repository must not prevent publication of the negative receipt.
+            return None
+        return sorted(pending) if pending is not None else None
+
     def append(self, event):
         phase = event['phase']
         if phase.startswith('stream-') or phase == 'host-output':
@@ -517,14 +688,29 @@ class SessionRuntime:
             target_pid = body.get('pid') or body.get('process_group')
             if identity := _process_identity(target_pid):
                 body['process_identity'] = identity
+        if (
+            phase in ('result', 'settlement_busy', 'finished', 'native-goal')
+            and 'cleanup_confirmed' in body
+            and body.get('cleanup_confirmed') is not True
+            and 'unconfirmed_external_ops_at_receipt' not in body
+        ):
+            snap_ops = self._snapshot_unconfirmed_external_ops()
+            if snap_ops is not None:
+                body['unconfirmed_external_ops_at_receipt'] = snap_ops
         return self.evidence.put(self.task_id, f'{self.session_id}-process-{phase}',
                                  json.dumps(body, sort_keys=True).encode(), kind='session_runtime')
 
     def read(self, phase):
         identifier = f'{self.session_id}-process-{phase}'
-        if not self.evidence.exists(self.task_id, identifier):
+        # A preflight is_file() can collapse storage errors into a missing receipt.
+        try:
+            raw = self.evidence.read_bytes(self.task_id, identifier)
+        except FileNotFoundError:
             return None
-        return json.loads(self.evidence.read_bytes(self.task_id, identifier))
+        receipt = json.loads(raw)
+        if not isinstance(receipt, dict):
+            raise ValueError(f'Invalid {phase} receipt for session {self.session_id}')
+        return receipt
 
     def record_not_started(self, *, phase='preparation', reason='', error_kind=None,
                            exception_type=None, traceback_ref=None) -> bool:
@@ -558,7 +744,7 @@ class SessionRuntime:
     def lifecycle_receipt(self, legacy_expired=False):
         """Single source of truth for session terminal lifecycle and cleanup confirmation."""
         native_goal = self.read('native-goal')
-        if isinstance(native_goal, dict) and native_goal.get('cleanup_confirmed') is False:
+        if isinstance(native_goal, dict) and 'cleanup_confirmed' in native_goal and native_goal.get('cleanup_confirmed') is not True:
             return {
                 'cleanup_confirmed': False,
                 'terminal_state': 'cleanup_unknown',
@@ -582,7 +768,8 @@ class SessionRuntime:
             }
         finished = self.read('finished')
         result = self.read('result')
-        if isinstance(finished, dict) and finished.get('cleanup_confirmed') is False:
+        settlement_busy = self.read('settlement_busy')
+        if isinstance(finished, dict) and 'cleanup_confirmed' in finished and finished.get('cleanup_confirmed') is not True:
             return {
                 'cleanup_confirmed': False,
                 'terminal_state': 'cleanup_unknown',
@@ -590,6 +777,42 @@ class SessionRuntime:
                 'turn_start_attempted': None,
                 'basis': 'finished_cleanup_unconfirmed',
                 'reason': 'Recorded finished receipt reported unconfirmed process cleanup.',
+            }
+        registered = self.read('registered')
+        if isinstance(finished, dict) and finished.get('cleanup_confirmed') is True:
+            local_process_confirmed = True
+        elif groups:
+            local_process_confirmed = all(
+                _group_receipt(group, groups[group])['cleanup_confirmed']
+                for group in sorted(groups)
+            )
+        elif isinstance(registered, dict):
+            local_process_confirmed = registered.get('protocol') in ('codex-handshake/v1', 'bounded_parser/v1')
+        else:
+            local_process_confirmed = bool(legacy_expired)
+        if isinstance(result, dict) and 'cleanup_confirmed' in result and result.get('cleanup_confirmed') is not True:
+            return {
+                'cleanup_confirmed': False,
+                'local_process_cleanup_confirmed': local_process_confirmed,
+                'terminal_state': 'cleanup_unknown',
+                'process_started': bool(groups or self.read('spawned') is not None),
+                'turn_start_attempted': None,
+                'basis': 'result_cleanup_unconfirmed',
+                'reason': 'Recorded result receipt reported unconfirmed session cleanup.',
+            }
+        if (
+            isinstance(settlement_busy, dict)
+            and 'cleanup_confirmed' in settlement_busy
+            and settlement_busy.get('cleanup_confirmed') is not True
+        ):
+            return {
+                'cleanup_confirmed': False,
+                'local_process_cleanup_confirmed': local_process_confirmed,
+                'terminal_state': 'cleanup_unknown',
+                'process_started': bool(groups or self.read('spawned') is not None),
+                'turn_start_attempted': None,
+                'basis': 'settlement_busy_cleanup_unconfirmed',
+                'reason': 'Recorded settlement_busy receipt reported unconfirmed session cleanup.',
             }
         if ((isinstance(finished, dict) and finished.get('cleanup_confirmed') is True)
                 or (isinstance(result, dict) and result.get('cleanup_confirmed') is True)):

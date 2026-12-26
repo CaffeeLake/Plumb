@@ -190,6 +190,33 @@ def _validate_target(store, conversation, source, action):
         raise ValueError('The Lead still owns an active or unclean dialogue response.')
 
 
+def _has_pending_final_receipts_for_task(store, task_id: str) -> bool:
+    import json
+    from pathlib import Path
+    from plumb.kernel import statuses
+
+    if any(s.record.task_id == task_id for s in store.list_inflight_sessions()):
+        return True
+    root = getattr(store, 'sessions_root', None)
+    if root:
+        tasks_dir = Path(root) / '.tasks'
+        if tasks_dir.is_dir():
+            try:
+                for entry in tasks_dir.glob('*.pending_final.json'):
+                    try:
+                        body = json.loads(entry.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(body, dict) and body.get('task_id') == task_id:
+                        return True
+            except OSError:
+                pass
+    for _id, row, _rev in store._repo.list_collection('dispatch_requests', task_id=task_id):
+        if isinstance(row, dict) and row.get('status') in ('running', 'pausing', 'cancelling') and not row.get('settled'):
+            return True
+    return False
+
+
 def _validate_action_status(store, task_id, action):
     from plumb.kernel import statuses
     from plumb.service.recovery import _operator_stopped
@@ -200,6 +227,8 @@ def _validate_action_status(store, task_id, action):
         if stopped or task.status == statuses.CANCELLED:
             raise ValueError('An explicitly stopped or cancelled task cannot reuse its authorization; use /new.')
         if task.status in (statuses.COMPLETED, statuses.FAILED, statuses.BUDGET_EXHAUSTED):
+            if task.status in (statuses.COMPLETED, statuses.BUDGET_EXHAUSTED) and _has_pending_final_receipts_for_task(store, task_id):
+                return
             raise ValueError(f'Task is {task.status}; continuation is not available.')
     elif action == 'pause':
         if stopped or task.status in (statuses.CANCELLED, statuses.COMPLETED,

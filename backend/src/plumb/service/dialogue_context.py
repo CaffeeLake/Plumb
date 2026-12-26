@@ -66,6 +66,8 @@ def research_progress_snapshot(store, task_id, *, task_snapshot=None,
             else execution_failures(store, task_id)
         ),
     }
+    if task.status in (statuses.BLOCKED, statuses.PAUSED):
+        summary['recoverable_via_continue'] = True
     if blackboard := _port_blackboard_summary(store, task_id):
         summary['port_blackboard'] = blackboard
     if task.goal_criteria:

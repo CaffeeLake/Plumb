@@ -214,13 +214,15 @@ def _block_recovery(store, ids, review, code, reason):
 
 
 def _cleanup_confirmed(store, review, reviews, evidence):
+    from plumb.kernel.attempt_execution import session_cleanup_confirmed_with_store
+
     work_ids = {work.work_order_id for work in reviews} | {review.exit_review_for}
     sessions = [body for _, body, _ in store._repo.list_collection('sessions', task_id=review.task_id)
                 if body['work_order_id'] in work_ids]
     if any(row['status'] == statuses.SESSION_RUNNING for row in sessions):
         return False
     session_ids = {row['session_id'] for row in sessions}
-    if any(not SessionRuntime(evidence, review.task_id, identifier).cleanup_receipt()['cleanup_confirmed']
+    if any(not session_cleanup_confirmed_with_store(store, evidence, review.task_id, identifier)
            for identifier in session_ids):
         return False
     for collection in ('application_resources', 'lab_operations'):

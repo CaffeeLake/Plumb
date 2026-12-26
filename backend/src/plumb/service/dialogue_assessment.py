@@ -14,13 +14,16 @@ def assessment_callback(service, turn, runtime):
 
 
 def stage_assessment(service, turn, runtime, name, arguments, call_id):
+    from plumb.persistence.write_gate import RepositoryBusy, run_tool_db_transaction, tool_busy_response
+
     if name != 'plumb_dialogue_assess' or not isinstance(call_id, str) or not call_id:
         raise ValueError('Invalid conversation assessment tool or call identity.')
     try:
         validate_dialogue_assessment(arguments, turn['message_ids'])
     except ValueError as error:
         raise ToolArgumentError(str(error), field='inputs', expected='each frozen input exactly once') from error
-    with service._store.transaction() as store:
+
+    def _stage_tx(store):
         current, revision = _require_owner(store, turn, runtime)
         previous = next((body for _, body, _ in store._repo.list_collection(ASSESSMENTS)
                          if body['turn_id'] == turn['turn_id'] and body['call_id'] == call_id), None)
@@ -35,13 +38,19 @@ def stage_assessment(service, turn, runtime, name, arguments, call_id):
                 'conversation_id': turn['conversation_id'], 'task_id': turn['task_id'],
                 'arguments': arguments, 'response': response,
                 'created_at': service._kernel._clock.now()}
-        # The untrusted provider call ID is data, never a filesystem component.
-        reference = service._evidence.put_conversation(turn['conversation_id'], identifier,
-            json.dumps(body, ensure_ascii=False).encode(), kind='dialogue_assessment')
+        reference = service._evidence.put_conversation(
+            turn['conversation_id'], identifier,
+            json.dumps(body, ensure_ascii=False).encode(), kind='dialogue_assessment',
+        )
         store._repo.save(ASSESSMENTS, identifier, {**body, 'evidence': reference}, 0)
         store._repo.save('dialogue_runtimes', turn['turn_id'],
                          {**current, 'assessment_id': identifier}, revision)
         return response
+
+    try:
+        return run_tool_db_transaction(service._store, _stage_tx, label='tool.plumb_dialogue_assess')
+    except RepositoryBusy as error:
+        return tool_busy_response(str(error))
 
 
 def _require_owner(store, turn, runtime):

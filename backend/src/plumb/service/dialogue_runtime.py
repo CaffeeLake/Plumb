@@ -29,12 +29,16 @@ from plumb.kernel.taskpack_builder import find_expert_entry, read_must_read
 from plumb.persistence.dialogue_runtime import (
     DialogueRuntime, bind_thread, cancelled, claim_runtime, retire_thread, settle_runtime, stream_frames,
 )
+from plumb.persistence.write_gate import RepositoryBusy, run_settlement_write
 from plumb.service.dialogue_context import dialogue_context, dialogue_prompt
 from plumb.service.dialogue_assessment import assessment_callback, assessed_inputs
 
 
 def run_dialogue(service, turn, context):
-    runtime, prior = claim_runtime(service, turn)
+    try:
+        runtime, prior = claim_runtime(service, turn)
+    except RepositoryBusy as error:
+        return {'status': 'failed', 'reason': str(error), 'cleanup_confirmed': True}
     if prior is not None:
         return prior
     receipts = DialogueRuntime(service._evidence, runtime, service._store)
@@ -159,14 +163,20 @@ def _archive(service, runtime, receipts, result, *, raw_stdout=None, provider_er
     if provider_error is not None and is_context_window_exceeded(
         str(provider_error), getattr(provider_error, 'diagnostics', None),
     ):
-        retire_thread(
+        run_settlement_write(lambda: retire_thread(
             service._store,
             runtime,
             reason=ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
             retired_thread_id=result.thread_id,
-        )
+        ))
         return
-    bind_thread(service._store, runtime, {'thread_id': result.thread_id})
+    from plumb.persistence.dialogue_runtime import replay_dialogue_thread_bindings
+
+    run_settlement_write(
+        lambda: replay_dialogue_thread_bindings(
+            service._store, service._evidence, runtime, final_thread_id=result.thread_id,
+        )
+    )
 
 
 def _finish(service, runtime, receipts, result, outcome, started):
@@ -181,7 +191,10 @@ def _finish(service, runtime, receipts, result, outcome, started):
         receipts.publish({'phase': 'result', **output, 'stop_reason': result.stop_reason})
     except Exception as error:
         output = _persistence_failure(output, '结果回执', error)
-    return settle_runtime(service, runtime, output)
+    try:
+        return run_settlement_write(lambda: settle_runtime(service, runtime, output))
+    except Exception as error:
+        return _persistence_failure(output, '运行态结算', error)
 
 
 def _persistence_failure(outcome, stage, error):
@@ -199,6 +212,8 @@ def _put(service, runtime, suffix, content, kind):
 
 
 def _provider_fault(service, runtime, error):
+    from plumb.persistence.write_gate import run_settlement_write
+
     diagnostic = {'reason': str(error), **(error.diagnostics or {})}
     if quota_exhausted_failure(diagnostic) or is_quota_exhausted(str(error), diagnostic):
         now = service._kernel._clock.now()
@@ -208,21 +223,28 @@ def _provider_fault(service, runtime, error):
         )
         parsed_until = parse_quota_reset_timestamp(reset_text, now)
         until = parsed_until if parsed_until is not None else float(now) + QUOTA_MIN_PROBE_WINDOW_S
-        with service._store.transaction() as store:
-            record_quota_exhaustion(
-                store,
-                runtime['provider_id'],
-                now=now,
-                until=until,
-                reason=str(error),
-                source_task_id=runtime.get('task_id'),
-                source_session_id=runtime.get('turn_id'),
-            )
+
+        def _write_quota():
+            with service._store.transaction(label='dialogue.record_quota_exhaustion') as store:
+                record_quota_exhaustion(
+                    store,
+                    runtime['provider_id'],
+                    now=now,
+                    until=until,
+                    reason=str(error),
+                    source_task_id=runtime.get('task_id'),
+                    source_session_id=runtime.get('turn_id'),
+                )
+
+        run_settlement_write(_write_quota)
         return
     if rate_limit_failure(diagnostic):
-        with service._store.transaction() as store:
-            record_cooldown(store, runtime['provider_id'], service._kernel._clock.now(), 30,
-                            runtime['turn_id'])
+        def _write_cooldown():
+            with service._store.transaction(label='dialogue.record_cooldown') as store:
+                record_cooldown(store, runtime['provider_id'], service._kernel._clock.now(), 30,
+                                runtime['turn_id'])
+
+        run_settlement_write(_write_cooldown)
 
 
 def stream_dialogue(service, conversation_id, cursors=None):

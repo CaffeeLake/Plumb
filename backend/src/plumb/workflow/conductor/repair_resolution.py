@@ -110,11 +110,25 @@ def _is_newer_than_request(index, row, req_pos, request_id, repair_pos=None):
     return False
 
 
+def _accepted_research_delivery(work, latest_deliveries: dict) -> dict | None:
+    if work.status != 'completed' or work.acceptance_scope != 'research':
+        return None
+    latest = latest_deliveries.get(work.work_order_id)
+    if not latest or latest.get('disposition') != 'accepted':
+        return None
+    if latest.get('attempt', work.attempts) != work.attempts:
+        return None
+    return latest
+
+
 def repair_candidates(store, task_id, *, evidence=None):
     if store.load_task(task_id).record.status != 'running':
         return []
     waiting = waiting_requests(store, task_id)
     if not waiting:
+        return []
+    all_orders = [stored.record for stored in store.list_work_orders(task_id)]
+    if not any(w.status == 'completed' and _repair_author_allowed(w) for w in all_orders):
         return []
     from plumb.kernel.store import list_task_events
 
@@ -122,7 +136,7 @@ def repair_candidates(store, task_id, *, evidence=None):
         'external_input_requested', 'runtime_prerequisite_gap_recorded',
         'runtime_prerequisite_gap_assigned', 'expert_exit_review_requested',
         'expert_exit_review_settled', 'expert_exit_review_protocol_degraded_accept',
-        'host_tool', 'artifact_staged', 'port_packet_published',
+        'host_tool', 'port_packet_published',
         'delivery_accepted', 'work_order_completed',
     )
     events = list_task_events(store, task_id, kinds=_REPAIR_EVENT_KINDS)
@@ -131,12 +145,12 @@ def repair_candidates(store, task_id, *, evidence=None):
                                         'runtime_prerequisite_gap_recorded')}
     ev = _resolve_evidence(store, evidence)
     task = store.load_task(task_id).record
-    repairs = _accepted_repairs(store, task_id, events, evidence=ev)
+    orders_by_id = {work.work_order_id: work for work in all_orders}
+    repairs = _accepted_repairs(store, task_id, events, evidence=ev, all_orders=all_orders)
     gap_assignments = _gap_assignment_index(events)
-    orders_by_id = {stored.record.work_order_id: stored.record for stored in store.list_work_orders(task_id)}
     candidates = []
     for work_id, request in waiting.items():
-        work = store.load_work_order(work_id).record
+        work = orders_by_id.get(work_id) or store.load_work_order(work_id).record
         if not _waiting_author(work):
             continue
         req_pos = positions.get(request['request_id'], -1)
@@ -323,15 +337,20 @@ def _repair_author_allowed(work):
     return bool(requests_allowed(work) or runtime_gaps_allowed(work))
 
 
-def _accepted_repairs(store, task_id, events, *, evidence=None):
+def _accepted_repairs(store, task_id, events, *, evidence=None, all_orders=None):
     reviews = {row['work_order_id']: (index, row) for index, row in enumerate(events)
                if row.get('kind') == 'expert_exit_review_settled' and row['accepted']}
-    all_orders = [stored.record for stored in store.list_work_orders(task_id)]
+    if all_orders is None:
+        all_orders = [stored.record for stored in store.list_work_orders(task_id)]
+    latest_deliveries = store.latest_deliveries_for_task(task_id)
     port_bus_active = has_port_bus(store, task_id)
     env_state = environment_for(store, task_id)
     current_mat_gen = env_state.get('material_generation') if isinstance(env_state, dict) else None
-    host_calls = host_observations(store, task_id, successful=True) if port_bus_active else {}
     host_calls_all = host_observations(store, task_id, successful=False) if port_bus_active else {}
+    host_calls = (
+        {ref: row for ref, row in host_calls_all.items() if (row.get('result') or {}).get('status') == 'succeeded'}
+        if port_bus_active else {}
+    )
     host_tool_positions = {
         (row.get('session_id'), row.get('call_id')): idx
         for idx, row in enumerate(events) if row.get('kind') == 'host_tool'
@@ -339,7 +358,7 @@ def _accepted_repairs(store, task_id, events, *, evidence=None):
     work_event_positions = _work_event_positions(events) if port_bus_active else {}
     packets_by_id = _port_packets_index(store, task_id) if port_bus_active else {}
     completed_dag_reviews = (
-        _completed_dag_reviews(store, task_id, all_orders, work_event_positions)
+        _completed_dag_reviews(store, task_id, all_orders, work_event_positions, latest_deliveries=latest_deliveries)
         if port_bus_active else ()
     )
 
@@ -347,7 +366,7 @@ def _accepted_repairs(store, task_id, events, *, evidence=None):
     for work in all_orders:
         if not _repair_author_allowed(work):
             continue
-        delivery = accepted_dependency(store, task_id, work.work_order_id)
+        delivery = _accepted_research_delivery(work, latest_deliveries)
         if not delivery:
             continue
 
@@ -489,12 +508,16 @@ def _current_host_verify_positions(store, work, delivery, host_calls, host_tool_
     return positions, refs
 
 
-def _completed_dag_reviews(store, task_id, all_orders, work_event_positions):
+def _completed_dag_reviews(store, task_id, all_orders, work_event_positions, *, latest_deliveries=None):
     reviews = []
     for work in all_orders:
         if work.status != 'completed' or work.expert_id not in _DAG_REVIEW_EXPERTS:
             continue
-        delivery = accepted_dependency(store, task_id, work.work_order_id)
+        delivery = (
+            _accepted_research_delivery(work, latest_deliveries)
+            if latest_deliveries is not None
+            else accepted_dependency(store, task_id, work.work_order_id)
+        )
         if not delivery:
             continue
         pos = _delivery_event_pos(work, delivery, work_event_positions)
@@ -1115,10 +1138,11 @@ def has_unobserved_repair_candidates(store, task_id, *, evidence=None):
     candidates = repair_candidates(store, task_id, evidence=evidence)
     if not candidates:
         return False
-    plans = [row for row in store.list_events(task_id, kinds=('plan',)) if not row.get('review_only')]
-    if not plans:
+    from plumb.kernel.impact_basis import latest_plan
+
+    latest = latest_plan(store, task_id)
+    if latest is None:
         return True
-    latest = plans[-1]
     observed = {tuple(item) for item in (latest.get('planning_inputs') or ()) if item}
     for wid, row in (latest.get('work_results') or {}).items():
         if not isinstance(row, dict):

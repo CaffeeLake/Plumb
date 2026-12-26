@@ -194,13 +194,24 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         """Materialize host-owned accepted dynamic-prover facts at the product scope."""
         task = self._require_task(task_id).record
         from plumb.kernel.validated_vulnerability_registry import (
-            build_validated_vulnerability_registry, write_validated_vulnerability_registry,
+            accepted_registry_delivery_basis,
+            build_validated_vulnerability_registry,
+            write_validated_vulnerability_registry,
         )
+
+        pre_basis = accepted_registry_delivery_basis(self._store, task.product_id)
         rows = build_validated_vulnerability_registry(
-            self._store, self._evidence, product_id=task.product_id)
-        receipt = write_validated_vulnerability_registry(
-            rows, sessions_root=self._store.sessions_root, product_id=task.product_id)
-        self._store.append_event(self._ids.mint('evt'), {**receipt, 'task_id': task_id})
+            self._store, self._evidence, product_id=task.product_id,
+        )
+        with self._store.transaction() as tx:
+            receipt = write_validated_vulnerability_registry(
+                rows,
+                sessions_root=tx.sessions_root,
+                product_id=task.product_id,
+                store=tx,
+                source_basis=pre_basis,
+            )
+            tx.append_event(self._ids.mint('evt'), {**receipt, 'task_id': task_id})
         return receipt
 
     def _start_authorized(self, authorization, goal, *, resolved_goal=None, research_reform=False,
@@ -280,9 +291,20 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                                       reason='Operator explicitly resumed this Goal material responsibility.')
         return self.status(task_id)
 
-    def reset_provider_quota_circuit(self, provider_id: str | None = None) -> bool:
+    def effective_provider_id(self, task_id: str | None = None) -> str:
+        from plumb.persistence.provider_cooldown import resolve_task_provider_id
+
+        eff_fn = getattr(self._kernel, 'effective_provider_id', None)
+        if callable(eff_fn):
+            return eff_fn(task_id)
+        default_pid = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default'
+        return resolve_task_provider_id(
+            self._store, task_id, default_provider_id=default_pid, configured_provider_id=default_pid,
+        )
+
+    def reset_provider_quota_circuit(self, provider_id: str | None = None, *, task_id: str | None = None) -> bool:
         """Clear a persisted provider quota circuit so an explicit operator run probes live quota."""
-        target = provider_id or (getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default')
+        target = provider_id or self.effective_provider_id(task_id)
         if not has_quota_circuit(self._store, target):
             return False
         with self._store.transaction() as store:
@@ -303,7 +325,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             return self.run_research(task_id)
         with task_dispatch_lock(self._store, task_id):
             if self._store.load_task(task_id).record.status == statuses.RUNNING:
-                self.reset_provider_quota_circuit()
+                self.reset_provider_quota_circuit(task_id=task_id)
             return self._run_adaptive(task_id)
 
     def _run_adaptive(self, task_id):
@@ -327,7 +349,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         in_tx = callable(active_tx) and active_tx() is not None
         if not in_tx and since_version is not None and cur_ver == since_version:
             return {'task_id': task_id, 'task_version': cur_ver, 'unchanged': True}
-        return {**self.status(task_id), 'task_version': cur_ver}
+        return self.status(task_id)
 
     def status(self, task_id: str) -> dict:
         """Poll task standing and file metadata without the report's coverage or artifact reads."""
@@ -344,6 +366,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         from plumb.service.task_health import build_task_observability
         from plumb.workflow.constrained_state import blocking_state
 
+        ver_before = self._store._repo.task_version(task_id)
         task = self._require_task(task_id).record
         research = registration(self._store, task_id)
         execution = work_execution_context(self._store, task_id)
@@ -381,9 +404,11 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
              if event.get('kind') == 'debug_expert_started'),
             None,
         )
+        ver_after = self._store._repo.task_version(task_id)
+        clean_task_version = ver_before if ver_before == ver_after else None
         return {
             'task_id': task_id,
-            'task_version': self._store._repo.task_version(task_id),
+            'task_version': clean_task_version,
             'status': task.status,
             'goal': task.goal,
             'research_start': research_start_summary(self._store, task_id),
@@ -393,7 +418,16 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             'knowledge_supply': self._kernel.knowledge_supply_status(task_id),
             'research_regime': research['regime'] if research else None,
             'scheduler': self._scheduler.status(task_id),
-            'scheduling': concurrency_status(self._store, task_id, self._kernel.scheduling, execution=execution),
+            'scheduling': concurrency_status(
+                self._store,
+                task_id,
+                (
+                    self._kernel.effective_scheduling_policy(task_id)
+                    if callable(getattr(self._kernel, 'effective_scheduling_policy', None))
+                    else self._kernel.scheduling
+                ),
+                execution=execution,
+            ),
             'source_experiment_authorized': False,
             'approval': self._approval_state(task_id),
             'converged': self._task_converged(task_id),
@@ -423,7 +457,9 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             **({'debug_expert': debug_event['expert_id']} if debug_event else {}),
         }
 
-    def stream(self, task_id: str, cursors=None, *, only_session_ids=None) -> dict:
+    def stream(
+        self, task_id: str, cursors=None, *, only_session_ids=None, _undrained_out=None, _scan_status_out=None,
+    ) -> dict:
         """A cheap live-digest poll: model-behaviour frames new since the caller's cursors.
 
         Frames are executor receipts (executor/codex.py ``_StreamPublisher``) written while
@@ -434,7 +470,10 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         from plumb.persistence.session_runtime import stream_frames
 
         frames, new_cursors = stream_frames(
-            self._evidence, task_id, cursors, only_session_ids=only_session_ids,
+            self._evidence, task_id, cursors,
+            only_session_ids=only_session_ids,
+            undrained_out=_undrained_out,
+            scan_status_out=_scan_status_out,
         )
         sessions = {}
         for frame in frames:
@@ -561,7 +600,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         if self._conductor.converged(task_id):
             return {'planned': False, 'converged': True, 'reason': 'Task already converged.'}
         if task.status == statuses.RUNNING:
-            self.reset_provider_quota_circuit()
+            self.reset_provider_quota_circuit(task_id=task_id)
 
         result = self._conductor.plan_round(task_id)
         dispatched: tuple[str, ...] = ()
@@ -585,7 +624,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         self._require_task(task_id)
         if not self._record_control(task_id, APPROVED):
             return {'approval': self._approval_state(task_id), 'dispatched': [], 'converged': True}
-        self.reset_provider_quota_circuit()
+        self.reset_provider_quota_circuit(task_id=task_id)
         if registration(self._store, task_id):
             return {'approval': APPROVED, 'invocation': self.enqueue(task_id),
                     'dispatched': [], 'converged': False}
@@ -608,7 +647,9 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
 
     def stop(self, task_id: str) -> dict:
         """Persist cancellation; acknowledge full cancellation only after all sessions exit."""
+        from plumb.kernel.cleanup_confirmation import observe_legacy_cleanup
         from plumb.persistence.conversation_messages import cancel_messages
+        from plumb.service.recovery import _confirm_released_failure_cleanups
 
         self._require_task(task_id)
         with self._store.transaction() as store:
@@ -623,8 +664,8 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                            if work.record.status in (statuses.PENDING, statuses.WAITING, statuses.PAUSED)]
                 for work in waiting:
                     store.save_work_order(Stored(work.record.with_status(statuses.CANCELLED), work.revision))
-                finish_stopped_task(store, task_id)
         self._scheduler.cancel(task_id)
+        observe_legacy_cleanup(self._store, self._evidence, task_id)
         cleanup = self._cleanup_resources(task_id, recover=True)
         if self._lease is not None:
             def _reap_cleanup(tid):
@@ -638,16 +679,23 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                 cleanup_callback=_reap_cleanup,
             )
         with self._store.transaction() as store:
-            finish_stopped_task(store, task_id)
+            if cleanup.get('cleanup_confirmed') is True and not _confirm_released_failure_cleanups(
+                store, self._evidence, task_id, [],
+            ):
+                finish_stopped_task(store, task_id)
+            else:
+                cleanup = {**cleanup, 'cleanup_confirmed': False}
             from plumb.service.environment_hold_settlement import reconcile_holds
 
             reconcile_holds(store, self._ids, task_id)
             status = store.load_task(task_id).record.status
+        if status == statuses.CANCELLING:
+            cleanup = {**cleanup, 'cleanup_confirmed': False}
         publish_dag_final_outputs(
             store=self._store, evidence=self._evidence, ids=self._ids,
             task_id=task_id, cleanup=cleanup,
         )
-        return {'approval': STOPPED, 'status': status, 'converged': True, 'cleanup': cleanup}
+        return {'approval': STOPPED, 'status': status, 'converged': cleanup['cleanup_confirmed'], 'cleanup': cleanup}
 
     def list_holds(self, task_id: str | None = None) -> list[dict]:
         """List active environment-change holds with owner status and cleanup readiness."""
@@ -814,7 +862,11 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             result = self._conductor.dispatch_batch(task_id)
             dispatched.extend(result.dispatched)
             if not result.dispatched:
-                if self._kernel.has_active(task_id) or result.waiting and self._kernel.has_startup_retry(task_id):
+                if (
+                    self._kernel.has_active(task_id)
+                    or result.scheduling_wait
+                    or (result.waiting and self._kernel.has_startup_retry(task_id))
+                ):
                     self._kernel.wait_for_activity(task_id)
                     continue
                 break
@@ -839,6 +891,7 @@ def build_service(*, db_path, evidence_root, executor, product_id,
     repo = Repository(db_path)
     store = KernelStore(repo)
     evidence = EvidenceStore(evidence_root)
+    evidence.bind_repository(repo)
     clock = clock or SystemClock()
     lease = LeaseManager(store, clock, evidence=evidence)
     # One sequence shared by kernel, conductor, and operator decisions — seeded from what's already

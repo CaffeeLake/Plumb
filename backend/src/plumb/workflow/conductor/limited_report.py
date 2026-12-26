@@ -23,9 +23,12 @@ def drive(conductor, task_id, *, reason=''):
                     if not settlement(store, row)), None)
     if request is None:
         return False
+    from plumb.kernel.port_publication import defer_port_disk_exports
+
     kernel.collect_completed(task_id)
-    settle_exit_reviews(store, conductor._ids, task_id,
-                        max_attempts=kernel._max_attempts, evidence=kernel._evidence)
+    with defer_port_disk_exports(store, kernel._evidence, conductor._ids):
+        settle_exit_reviews(store, conductor._ids, task_id,
+                            max_attempts=kernel._max_attempts, evidence=kernel._evidence)
     experts = {row['expert_id'] for row in kernel.mount_report(task_id)['experts']}
     if _settle(conductor, request, experts):
         return False

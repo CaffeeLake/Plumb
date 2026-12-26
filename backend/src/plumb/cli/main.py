@@ -190,9 +190,21 @@ def _dispatch(service, args) -> dict:
         return service.run(args.task_id)
     if args.command == 'continue':
         continued = service.continue_task(args.task_id)
+        if isinstance(continued, dict) and continued.get('status') != 'running':
+            if getattr(args, 'async_mode', False):
+                return {**continued, 'invocation': None}
+            report = service.report(args.task_id)
+            return {**report, 'continuation': continued, 'invocation': None}
         if getattr(args, 'async_mode', False):
             invocation = service.enqueue(args.task_id)
             return {**continued, 'invocation': invocation}
+        if callable(getattr(service, 'enqueue', None)) and callable(getattr(service, 'run_invocation', None)):
+            inv = service.enqueue(args.task_id)
+            ran = _run_and_reconcile_cli_invocation(service, args.task_id, inv['invocation_id'])
+            if isinstance(ran, dict) and ran.get('error'):
+                raise RuntimeError(str(ran['error']))
+            report = service.report(args.task_id)
+            return {**report, 'continuation': continued, 'invocation': ran}
         report = service.run(args.task_id)
         return {**report, 'continuation': continued}
     if args.command in ('status', 'trace'):
@@ -210,6 +222,54 @@ def _dispatch(service, args) -> dict:
     if args.command == 'report':
         return service.report(args.task_id)
     raise ValueError(f'Unknown command: {args.command}')
+
+
+def _pending_dispatch_error(result):
+    if result.get('dispatch_state') == 'failed' or result.get('dispatch_error') is not None:
+        return result.get('dispatch_error') or result.get('error') or 'Execution failed'
+    return None
+
+
+def _run_and_reconcile_cli_invocation(service, task_id: str, invocation_id: str):
+    import time
+    from plumb.persistence.write_gate import is_transient_storage_busy
+
+    ran = service.run_invocation(invocation_id)
+    if not (isinstance(ran, dict) and ran.get('settlement_pending')):
+        return ran
+    dispatch_error = _pending_dispatch_error(ran)
+    deadline = time.monotonic() + 10.0
+    kernel = getattr(service, '_kernel', None)
+    sched = getattr(service, '_scheduler', None)
+    repo = getattr(getattr(service, '_store', None), '_repo', None)
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        try:
+            if kernel is not None and callable(getattr(kernel, 'reconcile_inflight', None)):
+                kernel.reconcile_inflight(task_id)
+            if sched is not None and callable(getattr(sched, 'reconcile_pending', None)):
+                sched.reconcile_pending(task_id=task_id, invocation_id=invocation_id, timeout_s=0.5, attempts=1)
+            if repo is None or not callable(getattr(repo, 'load', None)):
+                break
+            loaded = repo.load('dispatch_requests', invocation_id)
+        except Exception as err:
+            if not is_transient_storage_busy(err):
+                if dispatch_error:
+                    raise RuntimeError(f'{dispatch_error} ({err})') from err
+                raise
+            continue
+        if not (isinstance(loaded, tuple) and isinstance(loaded[0], dict)):
+            break
+        doc = loaded[0]
+        # Pause and cancellation can change status while the final write is still pending.
+        if doc.get('settled') is True:
+            return {**doc, 'error': dispatch_error} if dispatch_error else doc
+        if doc.get('status') == 'queued' and not dispatch_error and doc.get('error') is None:
+            ran = service.run_invocation(invocation_id)
+            if not (isinstance(ran, dict) and ran.get('settlement_pending')):
+                return ran
+            dispatch_error = _pending_dispatch_error(ran)
+    return {**ran, 'error': dispatch_error or ran.get('error') or 'Dispatch receipt still pending.'}
 
 
 def _debug_expert(service, args):

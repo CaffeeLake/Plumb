@@ -10,6 +10,7 @@ from plumb.service.conversation_messages import messages_for_conversation
 from plumb.service.dialogue_settlement import fail_reply, reply_result, settle_reply, wait_reply
 from plumb.persistence.session_runtime import execution_lock
 from plumb.persistence.source_runtime import RuntimeBusy
+from plumb.persistence.write_gate import run_settlement_write
 
 
 class DialogueOperations:
@@ -57,15 +58,19 @@ class DialogueOperations:
             result = run_dialogue(self, turn, context)
         except Exception as error:
             # The boundary owns an unfinished reply even when the executor cannot return one.
-            return fail_reply(self, turn, str(error), {'cleanup_confirmed': not started})
+            has_runtime = self._store._repo.load('dialogue_runtimes', turn['turn_id']) is not None
+            clean = (not started) or (not has_runtime)
+            return run_settlement_write(lambda: fail_reply(self, turn, str(error), {'cleanup_confirmed': clean}))
         if result['status'] == 'waiting':
-            return wait_reply(self, turn, result)
+            return run_settlement_write(lambda: wait_reply(self, turn, result))
         if result['status'] == 'failed' or result.get('cleanup_confirmed') is False:
-            return fail_reply(self, turn, result.get('reason') or '回答执行清理尚未确认。', result)
+            return run_settlement_write(
+                lambda: fail_reply(self, turn, result.get('reason') or '回答执行清理尚未确认。', result)
+            )
         try:
-            return settle_reply(self, turn, result)
+            return run_settlement_write(lambda: settle_reply(self, turn, result))
         except ValueError as error:
-            return fail_reply(self, turn, str(error), result)
+            return run_settlement_write(lambda: fail_reply(self, turn, str(error), result))
 
     def _dialogue_snapshot(self, turn):
         from plumb.service.dialogue_context import research_progress_snapshot
@@ -124,8 +129,9 @@ class DialogueOperations:
             for key in ('reply_error', 'reason', 'action_proposal', 'action_status'):
                 updated.pop(key, None)
             store._repo.save(MESSAGES, message_id, updated, revision)
-            provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default'
-            clear_quota_circuit(store, provider_id)
+            from plumb.persistence.provider_cooldown import effective_service_provider_id
+
+            clear_quota_circuit(store, effective_service_provider_id(self, conversation.get('task_id')))
             return updated
 
     def dismiss_message(self, conversation_id, message_id):
@@ -163,16 +169,15 @@ class DialogueOperations:
     def conversation_response_receipt(self, conversation_id, turn_id, *, owner_id):
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError('A specific dialogue turn is required for its cleanup receipt.')
-        with self._store.transaction() as store:
-            conversation, _ = self._conversation(conversation_id, store=store)
-            row = store._repo.load(TURNS, turn_id)
-            if row is None or row[0]['conversation_id'] != conversation['conversation_id']:
-                raise ValueError('Dialogue turn does not belong to this conversation.')
-            turn = row[0]
-            if not owner_id or turn.get('owner_id') != owner_id:
-                raise ValueError('Dialogue turn belongs to another caller.')
-            return {key: turn.get(key) for key in
-                    ('turn_id', 'status', 'cancel_requested', 'cleanup_confirmed')}
+        conversation, _ = self._conversation(conversation_id)
+        row = self._store._repo.load(TURNS, turn_id)
+        if row is None or row[0]['conversation_id'] != conversation['conversation_id']:
+            raise ValueError('Dialogue turn does not belong to this conversation.')
+        turn = row[0]
+        if not owner_id or turn.get('owner_id') != owner_id:
+            raise ValueError('Dialogue turn belongs to another caller.')
+        return {key: turn.get(key) for key in
+                ('turn_id', 'status', 'cancel_requested', 'cleanup_confirmed')}
 
 
 def _coordinator_lock(service, conversation_id):

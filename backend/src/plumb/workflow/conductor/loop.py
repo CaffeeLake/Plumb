@@ -8,6 +8,7 @@ also permit deterministic controlled acceptance without starting real research.
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+import os
 
 from plumb.contracts.provider_error import (
     ERROR_KIND_QUOTA_EXHAUSTED,
@@ -23,6 +24,8 @@ from plumb.persistence.provider_cooldown import (
     record_quota_exhaustion,
 )
 from plumb.persistence.task_owner import task_owner
+from plumb.persistence.session_runtime import RuntimeBusy
+from plumb.persistence.write_gate import RepositoryBusy, run_settlement_write
 from plumb.kernel.research_contract import enabled
 from plumb.kernel.host_waits import resolve_plan_waits
 from plumb.workflow.conductor.impact import dispatch_guard, current_inputs, hard_wait, hard_wait_strict
@@ -200,6 +203,7 @@ class ConductorLoop:
         self._supervision_interval_s = supervision_interval_s
         self._supervision_last = {}
         self._lead_runs = {}
+        self._reconciled_lead_fault_tasks: set[str] = set()
 
     def owned_task_ids(self):
         return set(self._lead_runs)
@@ -215,13 +219,71 @@ class ConductorLoop:
         with task_owner(self._store, task_id):
             outcome = self._plan_round_owned(task_id, research_inputs=research_inputs,
                 research_stage=research_stage, review_only=review_only)
-            with self._store.transaction() as store:
-                remember_outcome(store, self._ids, task_id, outcome, self._kernel._clock.now(), review_only=review_only)
+            if not (review_only or outcome.interrupted or outcome.waiting):
+                def _save_outcome():
+                    with self._store.transaction(label='conductor.remember_outcome') as store:
+                        remember_outcome(
+                            store, self._ids, task_id, outcome,
+                            self._kernel._clock.now(), review_only=review_only,
+                        )
+                try:
+                    run_settlement_write(_save_outcome)
+                except RepositoryBusy:
+                    pass
             return outcome
+
+    def _reconcile_planning_sessions(self, task_id: str):
+        reconcile_fn = getattr(self._kernel, 'reconcile_inflight', None)
+        try:
+            reconciled_sids = tuple(reconcile_fn(task_id)) if callable(reconcile_fn) else ()
+            repo = getattr(self._store, '_repo', None)
+            if reconciled_sids and repo is not None:
+                lead_retry = retry_state(self._store, task_id)
+                if (
+                    isinstance(lead_retry, dict)
+                    and not lead_retry.get('resolved')
+                    and lead_retry.get('retry_at') is None
+                    and not lead_retry.get('repository_busy_exhausted')
+                    and lead_retry.get('session_id') in reconciled_sids
+                ):
+                    # Signal convergence driver to run plan_round so Lead retry budget & final_attempt gates evaluate cleanly.
+                    self._reconciled_lead_fault_tasks.add(task_id)
+            corr = repo.load('planning_corrections', task_id) if repo is not None else None
+            if corr and isinstance(corr[0], dict) and corr[0].get('state') == 'running':
+                def _release_dead():
+                    with self._store.transaction(label='conductor.release_dead_correction') as store:
+                        release_running_correction(store, task_id, only_dead_session=True)
+
+                run_settlement_write(_release_dead)
+        except (RuntimeBusy, RepositoryBusy) as error:
+            interrupted = bool(execution_block_reason(self._store, task_id))
+            return PlanRoundResult(
+                '',
+                reason=str(error),
+                waiting=not interrupted,
+                plan_rejected=interrupted,
+                interrupted=interrupted,
+                execution_failed=True,
+            )
+        return None
+
+    def _wait_for_plan_activity(self, task_id: str) -> None:
+        if not self._kernel.has_active(task_id):
+            lead_retry = retry_state(self._store, task_id)
+            if isinstance(lead_retry, dict) and not lead_retry.get('resolved'):
+                retry_at = lead_retry.get('retry_at')
+                now = self._kernel._clock.now()
+                if isinstance(retry_at, (int, float)) and retry_at > now:
+                    wait_s = min(0.5, max(0.1, float(retry_at - now)))
+                    self._kernel.wait_for_activity(task_id, timeout=wait_s)
+                    return
+        self._kernel.wait_for_activity(task_id)
 
     def _plan_round_owned(self, task_id, *, research_inputs=(),
                           research_stage='product:1:open_research', review_only=False):
         """Rework malformed planner output before treating it as a research decision."""
+        if reconcile_wait := self._reconcile_planning_sessions(task_id):
+            return reconcile_wait
         if pause_reason := self._check_and_pause_on_quota_exhaustion(task_id):
             return PlanRoundResult('', reason=pause_reason, plan_rejected=True, interrupted=True)
         if reason := execution_block_reason(self._store, task_id):
@@ -240,7 +302,10 @@ class ConductorLoop:
             block_capability(self, task_id, error)
             return PlanRoundResult('', reason=str(error), plan_rejected=True,
                                    execution_failed=True)
+        from plumb.kernel.port_publication import reconcile_deferred_port_publications
+
         ensure_preparation(self._store, self._ids, task_id)
+        reconcile_deferred_port_publications(self._store, self._kernel._evidence, self._ids, task_id=task_id)
         refresh_dependencies(self._store, task_id)
         from plumb.kernel.format_recovery import MAX_REPAIRS
 
@@ -384,18 +449,29 @@ class ConductorLoop:
             return PlanRoundResult(lead_session_id='', plan_rejected=True, reason=reason)
         failure = retry_state(self._store, task_id)
         if failure and not failure.get('resolved') and failure['retry_at'] is None:
-            return self._planning_fault(task_id, '', failure['reason'])
+            return self._planning_fault(
+                task_id, str(failure.get('session_id') or ''), failure['reason'],
+                allow_block=final_attempt,
+            )
         report = self._kernel.mount_report(task_id)
-        with self._store.transaction() as store:
-            record_demand(store, task_id, self._kernel.scheduling.provider_id,
-                          self._kernel._clock.now(), role='lead')
-            if reason := self._kernel.session_admission_reason(store, task_id, role=LEAD_ROLE):
-                return PlanRoundResult(lead_session_id='', reason=reason, waiting=True)
-            lead_session_id = self._open_lead_session(task_id, store, review_only=review_only)
-            if not store.load_session(lead_session_id).record.repair_of_session_id:
-                claim_correction(store, task_id, lead_session_id)
-            claim_retry(store, store.load_session(lead_session_id).record,
-                        tool_protocol=claim_ledger(store, task_id))
+        eff_provider_id = (
+            self._kernel.effective_provider_id(task_id)
+            if callable(getattr(self._kernel, 'effective_provider_id', None))
+            else self._kernel.scheduling.provider_id
+        )
+        try:
+            with self._store.transaction(label='conductor.open_lead_session') as store:
+                record_demand(store, task_id, eff_provider_id,
+                              self._kernel._clock.now(), role='lead')
+                if reason := self._kernel.session_admission_reason(store, task_id, role=LEAD_ROLE):
+                    return PlanRoundResult(lead_session_id='', reason=reason, waiting=True)
+                lead_session_id = self._open_lead_session(task_id, store, review_only=review_only)
+                if not store.load_session(lead_session_id).record.repair_of_session_id:
+                    claim_correction(store, task_id, lead_session_id)
+                claim_retry(store, store.load_session(lead_session_id).record,
+                            tool_protocol=claim_ledger(store, task_id))
+        except (RuntimeBusy, RepositoryBusy) as error:
+            return PlanRoundResult(lead_session_id='', reason=str(error), waiting=True)
         session = self._store.load_session(lead_session_id).record
         with self._kernel.session_guard(None, session) as descriptor:
             if self._store.load_session(lead_session_id).record.status != statuses.SESSION_RUNNING:
@@ -470,10 +546,15 @@ class ConductorLoop:
             reason_l = str(reason or '').lower()
             if is_quota_exhausted(reason):
                 return ERROR_KIND_QUOTA_EXHAUSTED
-            if 'repository is busy' in reason_l or 'database is locked' in reason_l:
+            if ('repository is busy' in reason_l or 'repository write lock' in reason_l
+                    or 'repository commit remained busy' in reason_l or 'database is locked' in reason_l):
                 return 'repository_busy'
             state = retry_state(self._store, task_id)
-            if isinstance(state, dict) and (not session_id or state.get('session_id') == session_id):
+            if (
+                isinstance(state, dict)
+                and not state.get('resolved')
+                and (not session_id or state.get('session_id') == session_id)
+            ):
                 rec = state
         rec_dict = rec if isinstance(rec, dict) else {}
         if quota_exhausted_failure(rec_dict) or is_quota_exhausted(reason, rec_dict):
@@ -483,6 +564,8 @@ class ConductorLoop:
         reason_l = str(reason or rec_dict.get('reason') or '').lower()
         if (rec_dict.get('error_kind') == 'repository_busy'
                 or 'repository is busy' in reason_l
+                or 'repository write lock' in reason_l
+                or 'repository commit remained busy' in reason_l
                 or 'database is locked' in reason_l):
             return 'repository_busy'
         return str(rec_dict.get('error_kind') or 'executor_error')
@@ -493,6 +576,21 @@ class ConductorLoop:
         """Detect hard daily/account quota exhaustion, open the circuit-breaker, and auto-pause."""
         now = self._kernel._clock.now()
         default_provider = self._kernel.scheduling.provider_id
+        from plumb.persistence.provider_cooldown import (
+            _read_workspace_configured_provider,
+            resolve_task_provider_id,
+        )
+
+        effective_provider = (
+            self._kernel.effective_provider_id(task_id)
+            if callable(getattr(self._kernel, 'effective_provider_id', None))
+            else resolve_task_provider_id(
+                self._store,
+                task_id,
+                default_provider_id=default_provider,
+                configured_provider_id=default_provider,
+            )
+        )
         handled_sessions: set[str] = set()
         for ev in self._store.list_events(task_id, kinds=('provider_quota_paused',)):
             if ev.get('source_session_id'):
@@ -502,7 +600,7 @@ class ConductorLoop:
                     handled_sessions.add(str(sid))
 
         detected_reason = ''
-        detected_provider = default_provider
+        detected_provider = effective_provider
         detected_session = ''
         detected_until = None
         detected_from_circuit = False
@@ -515,7 +613,7 @@ class ConductorLoop:
                 quota_exhausted_failure(fail_rec) or is_quota_exhausted(reason, fail_rec)
             ):
                 detected_reason = str(reason or fail_rec.get('reason') or '')
-                detected_provider = str(fail_rec.get('provider_id') or default_provider)
+                detected_provider = str(fail_rec.get('provider_id') or effective_provider)
                 detected_session = session_id or str(fail_rec.get('session_id') or '')
                 if detected_session:
                     matched_sessions.add(detected_session)
@@ -545,20 +643,20 @@ class ConductorLoop:
                     matched_sessions.add(row_sid)
                 if not detected_reason:
                     detected_reason = str(row.get('reason') or '')
-                    detected_provider = str(row.get('provider_id') or default_provider)
+                    detected_provider = str(row.get('provider_id') or effective_provider)
                     detected_session = row_sid
                     if isinstance(row.get('quota_exhausted_until'), (int, float)) and row['quota_exhausted_until'] > 0:
                         detected_until = float(row['quota_exhausted_until'])
 
         if not detected_reason:
-            circuit = quota_circuit_status(self._store, default_provider, now)
+            circuit = quota_circuit_status(self._store, effective_provider, now)
             if circuit is not None:
                 source_tid = circuit.get('source_task_id') or ''
                 if source_tid and source_tid != task_id:
                     source_task = self._store.load_task(source_tid)
                     if source_task is None or source_task.record.status in statuses.TERMINAL:
                         with self._store.transaction() as store:
-                            fresh = quota_circuit_status(store, default_provider, now)
+                            fresh = quota_circuit_status(store, effective_provider, now)
                             fresh_src = (fresh.get('source_task_id') or '') if fresh is not None else ''
                             if fresh is None:
                                 circuit = None
@@ -593,13 +691,15 @@ class ConductorLoop:
             f'（预计重置/可探测时间：{reset_str}；原因：{detected_reason[:240]}）。'
             f'请待配额重置、扩容配额或切换模型服务商后执行 /continue 恢复。'
         )
+        from plumb.kernel.environment_dispatch import should_invalidate_environment_on_control
         from plumb.kernel.pause import pause_request
+        from plumb.persistence.environment_state import invalidate
         from plumb.service.environment_hold_settlement import reconcile_holds
 
         invalidate_cache = getattr(self._kernel, '_invalidate_cancel_cache', None)
         if callable(invalidate_cache):
             invalidate_cache(task_id)
-        with self._store.transaction() as store:
+        with self._store.transaction(label='conductor.quota_pause') as store:
             loaded_task = store.load_task(task_id)
             if (
                 not detected_from_circuit
@@ -616,12 +716,17 @@ class ConductorLoop:
                     source_session_id=detected_session,
                 )
             if loaded_task is not None and loaded_task.record.status == statuses.RUNNING:
+                if should_invalidate_environment_on_control(store, task_id, include_uncleaned_ops=True):
+                    invalidate(store, self._ids, task_id, '配额耗尽触发自动暂停；恢复动态研究前需重新检查服务就绪。')
+                    loaded_task = store.load_task(task_id) or loaded_task
                 store.save_task(Stored(loaded_task.record.with_status(statuses.PAUSING), loaded_task.revision))
                 for row in store.list_work_orders(task_id):
                     if row.record.status in (statuses.PENDING, statuses.WAITING):
                         store.save_work_order(Stored(row.record.with_status(statuses.PAUSED), row.revision))
                 finish_stopped_task(store, task_id)
                 reconcile_holds(store, self._ids, task_id)
+                env_pid_now = (os.environ.get('PLUMB_CODEX_PROVIDER') or '').strip()
+                ws_pid_now = _read_workspace_configured_provider(store._repo) or ''
                 store.append_decision(self._ids.mint('dec'), pause_request(
                     task_id,
                     'provider_quota_exhausted',
@@ -630,12 +735,21 @@ class ConductorLoop:
                     reason=pause_reason,
                     session_id=detected_session,
                     failure_id=detected_session,
-                    extra={'quota_exhausted_until': detected_until},
+                    extra={
+                        'quota_exhausted_until': detected_until,
+                        'provider_id': detected_provider,
+                        'configured_provider_id': default_provider,
+                        'env_provider_id': env_pid_now,
+                        'workspace_provider_id': ws_pid_now,
+                    },
                 ))
                 store.append_event(self._ids.mint('evt'), {
                     'kind': 'provider_quota_paused',
                     'task_id': task_id,
                     'provider_id': detected_provider,
+                    'configured_provider_id': default_provider,
+                    'env_provider_id': env_pid_now,
+                    'workspace_provider_id': ws_pid_now,
                     'source_session_id': detected_session,
                     **({'handled_session_ids': sorted(matched_sessions)} if matched_sessions else {}),
                     'from_shared_circuit': detected_from_circuit,
@@ -654,7 +768,11 @@ class ConductorLoop:
                 body = loaded[0]
         if body is None:
             state = retry_state(self._store, task_id)
-            if isinstance(state, dict):
+            if (
+                isinstance(state, dict)
+                and not state.get('resolved')
+                and (not session_id or state.get('session_id') == session_id)
+            ):
                 body = state
         if not isinstance(body, dict):
             return False
@@ -670,8 +788,15 @@ class ConductorLoop:
     def _lead_cleanup_confirmed(self, task_id: str, session_id: str) -> bool:
         if not session_id:
             return False
+        from plumb.kernel.attempt_execution import (
+            _has_uncleaned_session_external_ops,
+            session_cleanup_confirmed_with_store,
+        )
+        from plumb.kernel.runtime_failures import is_failure_cleanup_reconciled
         from plumb.persistence.session_runtime import SessionRuntime
 
+        evidence = getattr(self._kernel, '_evidence', None)
+        has_real_ev = evidence is not None and callable(getattr(evidence, 'exists', None))
         session_ids = [session_id]
         loaded_sess = self._store.load_session(session_id)
         if loaded_sess is not None and loaded_sess.record.repair_of_session_id:
@@ -679,12 +804,18 @@ class ConductorLoop:
             if source_id and source_id not in session_ids:
                 session_ids.append(source_id)
         for sid in session_ids:
-            loaded_fail = self._store._repo.load('runtime_failures', sid)
-            if loaded_fail and loaded_fail[0].get('cleanup_confirmed') is False:
+            if _has_uncleaned_session_external_ops(self._store, task_id, sid):
                 return False
-            receipt = SessionRuntime(self._kernel._evidence, task_id, sid).cleanup_receipt()
-            if not bool(receipt.get('cleanup_confirmed')):
-                return False
+            if has_real_ev:
+                if not session_cleanup_confirmed_with_store(self._store, evidence, task_id, sid):
+                    return False
+            else:
+                loaded_fail = self._store._repo.load('runtime_failures', sid)
+                if loaded_fail and not is_failure_cleanup_reconciled(loaded_fail[0]):
+                    return False
+                receipt = SessionRuntime(evidence, task_id, sid).cleanup_receipt()
+                if not bool(receipt.get('cleanup_confirmed')):
+                    return False
         return True
 
     def _rearm_lead_execution_retry(
@@ -745,29 +876,48 @@ class ConductorLoop:
         from plumb.workflow.conductor.tool_protocol_recovery import protocol_failure, recover_protocol
 
         if session_id:
-            with self._store.transaction() as store:
-                loaded_s = store.load_session(session_id)
-                owner_id = (
-                    (loaded_s.record.repair_of_session_id or session_id)
-                    if loaded_s is not None else session_id
-                )
-                release_running_correction(store, task_id, owner_id)
+            corr = self._store._repo.load('planning_corrections', task_id)
+            if corr and corr[0].get('state') == 'running':
+                def _release_corr():
+                    with self._store.transaction(label='conductor.release_correction') as store:
+                        loaded_s = store.load_session(session_id)
+                        owner_id = (
+                            (loaded_s.record.repair_of_session_id or session_id)
+                            if loaded_s is not None else session_id
+                        )
+                        release_running_correction(store, task_id, owner_id)
+
+                run_settlement_write(_release_corr)
         if pause_reason := self._check_and_pause_on_quota_exhaustion(
             task_id, session_id=session_id, reason=reason,
         ):
             return PlanRoundResult(session_id, reason=pause_reason, waiting=False,
                                    plan_rejected=True, interrupted=True, execution_failed=True)
-        with self._store.transaction() as store:
-            recover_protocol(store, self._ids, task_id, self._kernel._clock.now())
-        failure = retry_state(self._store, task_id)
+        if protocol_failure(self._store, task_id) is not None:
+            run_settlement_write(lambda: self._recover_protocol_tx(task_id))
+        raw_failure = retry_state(self._store, task_id)
+        failure = (
+            raw_failure
+            if (
+                isinstance(raw_failure, dict)
+                and not raw_failure.get('resolved')
+                and (not session_id or not raw_failure.get('session_id') or raw_failure.get('session_id') == session_id)
+            )
+            else None
+        )
+        if isinstance(failure, dict) and failure.get('repository_busy_exhausted'):
+            invalidate_cache = getattr(self._kernel, '_invalidate_cancel_cache', None)
+            if callable(invalidate_cache):
+                invalidate_cache(task_id)
         protocol = protocol_failure(self._store, task_id)
         session_id = session_id or (protocol['session_id'] if protocol else '')
         interrupted = bool(execution_block_reason(self._store, task_id))
         waiting = bool(not interrupted and (input_wait_reason(self._store, task_id)
                        or failure and failure['retry_at'] is not None))
         if not waiting and not interrupted and protocol and allow_block:
+            fail_sid = (failure.get('session_id') if isinstance(failure, dict) else None) or protocol['session_id']
             with self._store.transaction() as store:
-                record_problem(store, self._ids, task_id, failure['session_id'], reason,
+                record_problem(store, self._ids, task_id, fail_sid, reason,
                                self._kernel._clock.now(), kind='tool_protocol_failed')
         available = self._has_pending(task_id) or self._kernel.has_active(task_id)
         if enabled(self._store, task_id):
@@ -779,6 +929,12 @@ class ConductorLoop:
                 goal_mode._block_or_report(store, self._ids, task_id, self._kernel._evidence, reason)
         return PlanRoundResult(session_id, reason=reason, waiting=waiting,
                                plan_rejected=not waiting, interrupted=interrupted, execution_failed=True)
+
+    def _recover_protocol_tx(self, task_id: str) -> None:
+        from plumb.workflow.conductor.tool_protocol_recovery import recover_protocol
+
+        with self._store.transaction(label='conductor.recover_protocol') as store:
+            recover_protocol(store, self._ids, task_id, self._kernel._clock.now())
 
     def _commit_plan(self, store, task_id, session_id, result, report, reason, research_inputs=(),
                      research_stage='product:1:open_research', note_count=0, environment_generation=None,
@@ -944,7 +1100,7 @@ class ConductorLoop:
             prior_prob = current_blocked_problem(store, task_id)
             if prior_prob and prior_prob.get('failure_kind') in (
                 'execution_failed', 'tool_protocol_failed', 'empty_model_output',
-                'malformed_model_output',
+                'malformed_model_output', 'repository_busy',
             ):
                 clear_problem(store, self._ids, task_id, self._kernel._clock.now(),
                               reason='Lead execution recovered and emitted a structured plan.')
@@ -1167,7 +1323,12 @@ class ConductorLoop:
         )
 
         maybe_auto_dispatch_extractor_after_deploy(self._store, self._ids, task_id)
-        provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None)
+        eff_fn = getattr(self._kernel, 'effective_provider_id', None)
+        provider_id = (
+            eff_fn(task_id)
+            if callable(eff_fn)
+            else getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None)
+        )
         maybe_auto_dispatch_dynamic_prober(
             self._store, self._ids, task_id, now=self._kernel._clock.now(), provider_id=provider_id,
         )
@@ -1232,7 +1393,10 @@ class ConductorLoop:
 
     def dispatch_batch(self, task_id: str, *, before_plan_inputs=None, admission_guard=None):
         """Dispatch one round of gated work via the kernel loop (docs/02 §4 expert half)."""
+        from plumb.kernel.port_publication import reconcile_deferred_port_publications
+
         with task_owner(self._store, task_id):
+            reconcile_deferred_port_publications(self._store, self._kernel._evidence, self._ids, task_id=task_id)
             self._auto_dispatch_streaming_work(task_id)
             if enabled(self._store, task_id):
                 # Legacy round-local guards cannot override a newer final impact decision,
@@ -1275,9 +1439,16 @@ class ConductorLoop:
         ensure_preparation(self._store, self._ids, task_id)
         # A completed independent review is an input to the Lead's next plan. It must
         # be settled before convergence/stop predicates read the stale author state.
-        settle_exit_reviews(self._store, self._ids, task_id,
-                            max_attempts=self._kernel._max_attempts,
-                            evidence=self._kernel._evidence)
+        from plumb.kernel.port_publication import (
+            defer_port_disk_exports,
+            reconcile_deferred_port_publications,
+        )
+
+        with defer_port_disk_exports(self._store, self._kernel._evidence, self._ids):
+            settle_exit_reviews(self._store, self._ids, task_id,
+                                max_attempts=self._kernel._max_attempts,
+                                evidence=self._kernel._evidence)
+        reconcile_deferred_port_publications(self._store, self._kernel._evidence, self._ids, task_id=task_id)
         if self._store.load_task(task_id).record.goal_criteria:
             accepted = goal_mode.run_to_acceptance(self, task_id)
             from plumb.workflow.dag_engine import publish_dag_final_outputs
@@ -1317,17 +1488,26 @@ class ConductorLoop:
 
         plan_needed, inputs = True, frozenset()
         while not is_loop_halted(self._store, task_id):
+            if reconcile_wait := self._reconcile_planning_sessions(task_id):
+                if reconcile_wait.interrupted:
+                    break
+                self._wait_for_plan_activity(task_id)
+                continue
+            reconciled_lead_fault = task_id in self._reconciled_lead_fault_tasks
+            if reconciled_lead_fault:
+                self._reconciled_lead_fault_tasks.discard(task_id)
+                plan_needed = True
             if self._check_and_pause_on_quota_exhaustion(task_id):
                 break
             self._advance_reforms(task_id)
             if drive_limited_report(self, task_id):
                 continue
             self._auto_dispatch_streaming_work(task_id)
-            if not retry_requested(self._store, task_id) and self._dispatch_auto_fast_lane(task_id, inputs):
+            if not reconciled_lead_fault and not retry_requested(self._store, task_id) and self._dispatch_auto_fast_lane(task_id, inputs):
                 continue
-            if not retry_requested(self._store, task_id) and self._dispatch_permitted(task_id):
+            if not reconciled_lead_fault and not retry_requested(self._store, task_id) and self._dispatch_permitted(task_id):
                 continue
-            if wait_for_current_problem(self, task_id, allow_admitted_work=True):
+            if not reconciled_lead_fault and wait_for_current_problem(self, task_id, allow_admitted_work=True):
                 continue
             self._supervise_active(task_id)
             current_inputs = self._planning_input_snapshot(self._store, task_id)
@@ -1353,7 +1533,7 @@ class ConductorLoop:
             if plan_needed:
                 plan = self.plan_round(task_id)
                 if plan.waiting:
-                    self._kernel.wait_for_activity(task_id)
+                    self._wait_for_plan_activity(task_id)
                     continue
                 if plan.interrupted:
                     break
@@ -1639,6 +1819,11 @@ class ConductorLoop:
     # ---- lead session plumbing ---------------------------------------------
     def _open_lead_session(self, task_id: str, store, *, review_only=False) -> str:
         session_id = self._ids.mint('lead')
+        eff_provider_id = (
+            self._kernel.effective_provider_id(task_id)
+            if callable(getattr(self._kernel, 'effective_provider_id', None))
+            else self._kernel.scheduling.provider_id
+        )
         # A Lead has no work order of its own; it is its own unit (docs/02 §6).
         store.create_session(
             Session(
@@ -1646,7 +1831,7 @@ class ConductorLoop:
                 task_id=task_id,
                 role=LEAD_ROLE,
                 status=statuses.SESSION_RUNNING,
-                provider_id=self._kernel.scheduling.provider_id,
+                provider_id=eff_provider_id,
                 **lead_session_fields(store, task_id, session_id),
             )
         )
@@ -1987,8 +2172,18 @@ class ConductorLoop:
         evidence = getattr(self._kernel, '_evidence', None)
         if evidence is not None:
             blob = json.dumps(doc, ensure_ascii=False, indent=2).encode('utf-8')
-            ref = self._ids.mint('notes')
-            evidence.put(task_id, ref, blob, kind='shared_product_notes')
+            prestaged = getattr(self, '_prestaged_shared_notes', None)
+            if (
+                isinstance(prestaged, tuple)
+                and len(prestaged) == 3
+                and prestaged[0] == task_id
+                and prestaged[2] == blob
+                and evidence.exists(task_id, prestaged[1])
+            ):
+                ref = prestaged[1]
+            else:
+                ref = self._ids.mint('notes')
+                evidence.put(task_id, ref, blob, kind='shared_product_notes')
             artifacts.append({
                 'relative_path': 'shared_product_notes.json',
                 'artifact_ref': ref,

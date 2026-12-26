@@ -16,6 +16,7 @@ import os
 from pathlib import PurePosixPath
 import re
 import threading
+import time
 
 from plumb.cli.delivery_display import publication_text
 from plumb.cli.expert_content import timeline_blocks
@@ -140,9 +141,12 @@ class VirtualViewport:
         self._block_render_cache: dict[tuple[str, int, int, int], list[FragmentLine]] = {}
         self._pending_async_blocks: list[tuple[str, str, int]] = []
 
-    def prerender_blocks(self, blocks: list[dict], width: int) -> None:
+    def prerender_blocks(
+        self, blocks: list[dict], width: int, *, zoom_copy_safe: bool | None = None,
+    ) -> None:
         """Pre-render Markdown/Pygments blocks on a worker thread so render ticks stay O(1)."""
-        gutter = 0 if self.zoom_copy_safe else 3
+        use_zoom = self.zoom_copy_safe if zoom_copy_safe is None else bool(zoom_copy_safe)
+        gutter = 0 if use_zoom else 3
         inner = max(16, width - gutter)
         rendered_entries: dict[tuple[str, int, int, int], list[FragmentLine]] = {}
         for block in blocks:
@@ -348,6 +352,8 @@ class InspectorDrawerState:
 
     def open_drawer(self, *, section: str = 'experts', agent_id: str | None = None) -> None:
         self.open = True
+        setattr(self.controller, '_inspector_open', True)
+        setattr(self.controller, '_history_attempted_key', None)
         self.section = section if section in dict(SECTIONS) else 'experts'
         self.artifact_preview = None
         self.searching = False
@@ -362,6 +368,7 @@ class InspectorDrawerState:
 
     def close_drawer(self) -> None:
         self.open = False
+        setattr(self.controller, '_inspector_open', False)
         self.searching = False
         self.artifact_preview = None
         self.status_message = ''
@@ -568,10 +575,10 @@ class InspectorDrawerState:
                         md_body = f'### {title}\n\n{fence}{lang}\n{preview_text}\n{fence}{truncated_note}'
                 self.artifact_preview = (title, md_body, content)
             # Pre-render immediately on this worker thread so the next asyncio render tick is O(1) slice-only!
-            self.viewport.zoom_copy_safe = self.zoom_copy_safe
             self.viewport.prerender_blocks(
                 [{'key': 'preview', 'markdown': self.artifact_preview[1]}],
                 width=max(24, self._last_detail_width),
+                zoom_copy_safe=bool(self.zoom_copy_safe),
             )
             self._refresh_cache_key = None
             self.viewport.following = False
@@ -671,8 +678,16 @@ class InspectorDrawerState:
                 return None
             cache_id = task_id or f'__conv__:{conv_id}'
             sig = (cache_id, state_ver, lang)
-            if self._async_report_cache is None or self._async_report_cache[0][:2] != (cache_id, state_ver) or (
-                len(self._async_report_cache[0]) >= 3 and self._async_report_cache[0][2] != lang
+            rep_err_due = (
+                self._async_report_cache is not None
+                and any(isinstance(b, dict) and b.get('key') == 'rep_err' for b in (self._async_report_cache[1] or ()))
+                and time.monotonic() >= float(getattr(self, '_async_report_err_retry_at', 0.0) or 0.0)
+            )
+            if (
+                rep_err_due
+                or self._async_report_cache is None
+                or self._async_report_cache[0][:2] != (cache_id, state_ver)
+                or (len(self._async_report_cache[0]) >= 3 and self._async_report_cache[0][2] != lang)
             ):
                 # Preserve exact 4-tuple signature ('report', task_id, conv_id, state_ver) for compatibility!
                 return ('report', task_id, conv_id, state_ver)
@@ -680,20 +695,43 @@ class InspectorDrawerState:
         if not task_id:
             return None
         has_unhydrated = getattr(self.controller, 'has_unhydrated_streams', None)
-        if self.section == 'experts' and callable(has_unhydrated):
+        hydrate_due = time.monotonic() >= float(getattr(self.controller, '_hydrate_retry_after', 0.0) or 0.0)
+        if self.section == 'experts' and hydrate_due and callable(has_unhydrated):
             aid = self.selected_agent_id
             if aid and has_unhydrated(aid):
                 return ('hydrate_expert', task_id, aid)
-        elif self.section == 'artifacts' and callable(has_unhydrated):
+        elif self.section == 'artifacts' and hydrate_due and callable(has_unhydrated):
             if has_unhydrated(None):
                 return ('hydrate_all', task_id)
-        elif self.section == 'trace':
+        needs_hist = getattr(self.controller, 'needs_agent_history', None)
+        if self.section in ('experts', 'artifacts') and callable(needs_hist) and needs_hist():
+            return ('hydrate_history', task_id)
+        if self.section == 'trace':
             sig = (task_id, state_ver, lang)
-            if self._async_trace_cache is None or self._async_trace_cache[0][:2] != (task_id, state_ver) or (
-                len(self._async_trace_cache[0]) >= 3 and self._async_trace_cache[0][2] != lang
+            trace_err_due = (
+                self._async_trace_cache is not None
+                and any(isinstance(b, dict) and b.get('key') == 'trace_err' for b in (self._async_trace_cache[1] or ()))
+                and time.monotonic() >= float(getattr(self, '_async_trace_err_retry_at', 0.0) or 0.0)
+            )
+            if (
+                trace_err_due
+                or self._async_trace_cache is None
+                or self._async_trace_cache[0][:2] != (task_id, state_ver)
+                or (len(self._async_trace_cache[0]) >= 3 and self._async_trace_cache[0][2] != lang)
             ):
                 return ('trace', task_id, state_ver)
         return None
+
+    def _ensure_controller_history(self, task_id: str) -> None:
+        from plumb.contracts.callable_compat import supports_kwarg
+
+        ensure_hist = getattr(self.controller, 'ensure_agent_history', None)
+        if not callable(ensure_hist):
+            return
+        if supports_kwarg(ensure_hist, 'expected_task_id'):
+            ensure_hist(expected_task_id=task_id)
+        else:
+            ensure_hist()
 
     def preload_in_background(self, req: tuple) -> None:
         from plumb.contracts.callable_compat import supports_kwarg
@@ -701,14 +739,18 @@ class InspectorDrawerState:
         kind = req[0]
         hydrate = getattr(self.controller, 'hydrate_agent_streams', None)
         width = max(24, self._last_detail_width)
+        pre_gen = getattr(self.controller, '_conversation_generation', 0)
+        zoom_flag = bool(self.zoom_copy_safe)
         if kind == 'prerender':
             vp = self.viewport
             pending = list(vp._pending_async_blocks)
             blocks = [{'key': k, 'markdown': md} for k, md, _inner in pending]
-            vp.zoom_copy_safe = self.zoom_copy_safe
-            vp.prerender_blocks(blocks, width=width)
+            vp.prerender_blocks(blocks, width=width, zoom_copy_safe=zoom_flag)
             del vp._pending_async_blocks[:len(pending)]
+        elif kind == 'hydrate_history':
+            self._ensure_controller_history(req[1])
         elif kind in ('hydrate_expert', 'hydrate_all') and callable(hydrate):
+            self._ensure_controller_history(req[1])
             target = req[2] if kind == 'hydrate_expert' else None
             if supports_kwarg(hydrate, 'expected_task_id'):
                 hydrate(target, expected_task_id=req[1])
@@ -720,18 +762,27 @@ class InspectorDrawerState:
             )
             lang = current_lang()
             blocks = self._compute_report_blocks(task_id)
-            self.viewport.zoom_copy_safe = self.zoom_copy_safe
-            self.viewport.prerender_blocks(blocks, width=width)
+            self.viewport.prerender_blocks(blocks, width=width, zoom_copy_safe=zoom_flag)
             cur_conv_id = (getattr(self.controller, 'conversation', None) or {}).get('conversation_id')
-            if getattr(self.controller, 'task_id', None) == task_id and cur_conv_id == conv_id:
+            if (
+                getattr(self.controller, '_conversation_generation', 0) == pre_gen
+                and getattr(self.controller, 'task_id', None) == task_id
+                and cur_conv_id == conv_id
+            ):
+                has_err = any(isinstance(b, dict) and b.get('key') == 'rep_err' for b in blocks)
+                self._async_report_err_retry_at = (time.monotonic() + 1.0) if has_err else 0.0
                 self._async_report_cache = (((task_id or f'__conv__:{conv_id}'), state_ver, lang), blocks)
         elif kind == 'trace':
             _, task_id, state_ver = req
             lang = current_lang()
             blocks = self._compute_trace_blocks(task_id)
-            self.viewport.zoom_copy_safe = self.zoom_copy_safe
-            self.viewport.prerender_blocks(blocks, width=width)
-            if getattr(self.controller, 'task_id', None) == task_id:
+            self.viewport.prerender_blocks(blocks, width=width, zoom_copy_safe=zoom_flag)
+            if (
+                getattr(self.controller, '_conversation_generation', 0) == pre_gen
+                and getattr(self.controller, 'task_id', None) == task_id
+            ):
+                has_err = any(isinstance(b, dict) and b.get('key') == 'trace_err' for b in blocks)
+                self._async_trace_err_retry_at = (time.monotonic() + 1.0) if has_err else 0.0
                 self._async_trace_cache = ((task_id, state_ver, lang), blocks)
         self._refresh_cache_key = None
 
@@ -821,7 +872,7 @@ class InspectorDrawerState:
                 return 0
             if st in ('running', 'review_running', 'format_repair_running', 'rework'):
                 return 1
-            if st in ('waiting', 'reviewing', 'startup_retry', 'provider_retry'):
+            if st in ('waiting', 'reviewing', 'startup_retry', 'provider_retry', 'storage_retry', 'settlement_busy_pending', 'halted'):
                 return 2
             return 3
 
@@ -893,6 +944,10 @@ class InspectorDrawerState:
             _title, md_body, _raw = self.artifact_preview
             return [{'key': 'preview', 'markdown': md_body, 'expandable': False}]
         if self.section == 'experts':
+            if not self._async_mode and callable(getattr(self.controller, 'needs_agent_history', None)):
+                if self.controller.needs_agent_history():
+                    self.controller.ensure_agent_history()
+                    agents = list(getattr(self.controller, 'agents', ()) or ())
             agent = next((row for row in agents if row.get('agent_id') == self.selected_agent_id), None)
             if agent is None:
                 return [{'key': 'empty', 'markdown': tr(
@@ -913,6 +968,10 @@ class InspectorDrawerState:
             own_entries = [e for e in entries if e.agent_id == agent['agent_id']]
             return timeline_blocks(agent, own_entries, expanded, agents=agents)
         if self.section == 'artifacts':
+            if not self._async_mode and callable(getattr(self.controller, 'needs_agent_history', None)):
+                if self.controller.needs_agent_history():
+                    self.controller.ensure_agent_history()
+                    agents = list(getattr(self.controller, 'agents', ()) or ())
             has_unhydrated = getattr(self.controller, 'has_unhydrated_streams', None)
             if callable(has_unhydrated) and has_unhydrated(None) and not self._async_mode:
                 self.controller.hydrate_agent_streams(None)

@@ -77,6 +77,8 @@ def record_blockers(store, ids, task_id, rows, *, work_order_id=''):
 def hold_node_candidate(store, ids, stored):
     work = stored.record
     if not needs_node(store, work) or not (rows := admission_blockers(store, work.task_id)):
+        if work.waiting_for == 'lab_cleanup':
+            store.save_work_order(Stored(replace(work, waiting_for='', wait_reason=''), stored.revision))
         return False
     reason = blocker_summary(rows, store=store)
     if work.waiting_for != 'lab_cleanup' or work.wait_reason != reason:

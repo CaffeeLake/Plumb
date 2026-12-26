@@ -81,8 +81,14 @@ class ConversationOperations:
         return self._write_message(conversation_id, text, 'user', 'message', agent_id,
                                    submission_id=submission_id)
 
-    def record_reply(self, conversation_id, text, *, kind='message', agent_id=None, task_id=None):
-        return self._write_message(conversation_id, text, 'assistant', kind, agent_id, task_id=task_id)
+    def record_reply(
+        self, conversation_id, text, *, kind='message', agent_id=None, task_id=None, submission_id=None,
+    ):
+        validate_submission_id(submission_id)
+        return self._write_message(
+            conversation_id, text, 'assistant', kind, agent_id,
+            task_id=task_id, submission_id=submission_id,
+        )
 
     def edit_queued_message(self, conversation_id, message_id, text, *, submission_id=None):
         from plumb.service.queued_messages import edit_message
@@ -130,8 +136,9 @@ class ConversationOperations:
                                      leader_recipient=leader_recipient, submission_id=submission_id)
             record_submission(store, message, submission_id)
             if role == 'user':
-                provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default'
-                clear_quota_circuit(store, provider_id)
+                from plumb.persistence.provider_cooldown import effective_service_provider_id
+
+                clear_quota_circuit(store, effective_service_provider_id(self, target.get('task_id')))
             return message
 
     def _conversation(self, identifier, *, store=None):
@@ -184,7 +191,9 @@ def _require_binding_idle(store, body, *, action_id=None):
     if active_turn(store, body['conversation_id']):
         raise ValueError('The conversation Lead still owns an active or unclean dialogue turn.')
     tasks = set(_task_ids(body))
-    agents = store._repo.list_collection('agents')
-    if any(row.get('task_id') in tasks and row.get('expert_id') == 'conductor'
-           and (row.get('active_session_id') or row.get('active_dialogue_turn_id')) for _, row, _ in agents):
-        raise ValueError('The conversation Lead still owns an active or unclean research turn.')
+    for tid in tasks:
+        agents = store._repo.list_collection('agents', task_id=tid)
+        if any(row.get('task_id') == tid and row.get('expert_id') == 'conductor'
+               and (row.get('active_session_id') or row.get('active_dialogue_turn_id'))
+               for _, row, _ in agents):
+            raise ValueError('The conversation Lead still owns an active or unclean research turn.')

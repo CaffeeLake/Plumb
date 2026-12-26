@@ -470,6 +470,10 @@ class HostTools:
             return error.result()
         except ActionAdmissionError as error:
             return self._artifact_refusal(request, 'plumb_artifact_submit', args, call_id, error)
+        except RepositoryBusy as error:
+            from plumb.persistence.write_gate import tool_busy_response
+
+            return tool_busy_response(str(error))
         except InterruptedError as error:
             return {'status': 'cancelled', 'error': str(error), 'cleanup_confirmed': True}
         except ValueError as error:
@@ -496,6 +500,10 @@ class HostTools:
             return error.result()
         except ActionAdmissionError as error:
             return self._artifact_refusal(request, 'plumb_artifact_submit_batch', args, call_id, error)
+        except RepositoryBusy as error:
+            from plumb.persistence.write_gate import tool_busy_response
+
+            return tool_busy_response(str(error), artifact_refs=[], count=0, bytes=0)
         except InterruptedError as error:
             return {'status': 'cancelled', 'error': str(error), 'cleanup_confirmed': True,
                     'artifact_refs': [], 'count': 0, 'bytes': 0}
@@ -686,15 +694,20 @@ class HostTools:
         return finish_refusal(self, request, name, args, call_id, key, effect, execution_id, cause)
 
     def _retry_persistence(self, action, *, phase, execution_started=None,
-                           completion_observed=None, completion_result=None):
+                           completion_observed=None, completion_result=None, cancelled=None):
         """Retry repository admission only; callers never repeat external work."""
         last_error = None
-        for _attempt in range(TOOL_PERSISTENCE_ATTEMPTS):
+        backoffs = (0.25, 0.75)
+        cancel_cb = cancelled if execution_started is False else None
+        for attempt_idx in range(TOOL_PERSISTENCE_ATTEMPTS):
             try:
-                with self.store.transaction() as store:
+                tx_kwargs = {'cancelled': cancel_cb} if cancel_cb is not None else {}
+                with self.store.transaction(**tx_kwargs) as store:
                     return action(store)
             except RepositoryBusy as error:
                 last_error = error
+                if attempt_idx + 1 < TOOL_PERSISTENCE_ATTEMPTS:
+                    time.sleep(backoffs[min(attempt_idx, len(backoffs) - 1)])
 
         observed_text = ('completion result has been observed' if completion_observed
                           else 'executed tool has no observed completion result'

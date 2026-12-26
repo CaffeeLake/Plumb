@@ -16,7 +16,7 @@ from plumb.contracts.ui_stream import (
 from plumb.persistence import provider_cooldown
 from plumb.persistence.session_runtime import (
     _SAFE_ID, append_jsonl_frame, execution_lock, legacy_stream_blobs,
-    peek_jsonl_eof_seq, read_jsonl_frames,
+    peek_jsonl_eof_seq, read_jsonl_frames, read_legacy_frames,
 )
 
 RUNTIMES = 'dialogue_runtimes'
@@ -39,7 +39,12 @@ def claim_runtime(service, turn):
         current = store._repo.load('conversation_turns', turn['turn_id'])[0]
         if current['status'] not in ('claimed', 'waiting', 'running'):
             return None, failed('Dialogue response already ended.', cleanup=True)
-        if reason := admission_reason(store, turn, service._kernel.scheduling, service._kernel._clock.now()):
+        eff_policy = (
+            service._kernel.effective_scheduling_policy(turn['task_id'])
+            if callable(getattr(service._kernel, 'effective_scheduling_policy', None))
+            else service._kernel.scheduling
+        )
+        if reason := admission_reason(store, turn, eff_policy, service._kernel._clock.now()):
             return None, waiting(reason)
         agent, collection, revision = _agent(service, store, turn)
         if agent.get('active_session_id') or agent.get('active_dialogue_turn_id'):
@@ -49,14 +54,14 @@ def claim_runtime(service, turn):
         runtime = {key: turn[key] for key in ('turn_id', 'conversation_id', 'task_id', 'product_id',
                                              'reply_id', 'message_ids')}
         runtime.update(agent_id=agent['agent_id'], agent_collection=collection,
-            provider_id=service._kernel.scheduling.provider_id, status='running',
+            provider_id=eff_policy.provider_id, status='running',
             created_at=service._kernel._clock.now(), cleanup_confirmed=False,
             thread_id=agent.get('thread_id'), agent_dir=agent['agent_dir'])
         store._repo.save(RUNTIMES, turn['turn_id'], runtime, 0)
         provider_cooldown.record_admission(store, runtime['provider_id'], runtime['created_at'],
-            capacity=min(service._kernel.scheduling.max_inflight,
-                         service._kernel.scheduling.provider_max_inflight
-                         or service._kernel.scheduling.max_inflight))
+            capacity=min(eff_policy.max_inflight,
+                         eff_policy.provider_max_inflight
+                         or eff_policy.max_inflight))
     return {**runtime, 'agent': agent}, None
 
 
@@ -139,6 +144,28 @@ def bind_thread(store, runtime, event):
         if 'tool_contract' in event:
             fields['tool_contract'] = event['tool_contract']
         transaction._repo.save(runtime['agent_collection'], runtime['agent_id'], {**agent, **fields}, revision)
+
+
+def replay_dialogue_thread_bindings(store, evidence, runtime, *, final_thread_id: str | None = None) -> None:
+    """Idempotently replay persisted dialogue ``thread`` receipts (including ``tool_contract``)."""
+    conversation_id = runtime.get('conversation_id')
+    turn_id = runtime.get('turn_id')
+    if evidence is not None and conversation_id and turn_id and callable(getattr(evidence, 'read_conversation', None)):
+        idx = 1
+        while True:
+            phase = 'thread' if idx == 1 else f'thread-{idx}'
+            try:
+                raw = evidence.read_conversation(conversation_id, f'{turn_id}-process-{phase}')
+                rec = json.loads(raw)
+            except Exception:
+                rec = None
+            if not isinstance(rec, dict):
+                break
+            if rec.get('thread_id'):
+                bind_thread(store, runtime, rec)
+            idx += 1
+    if final_thread_id:
+        bind_thread(store, runtime, {'thread_id': final_thread_id})
 
 
 def retire_thread(store, runtime, *, reason: str, retired_thread_id: str | None = None):
@@ -261,7 +288,12 @@ class DialogueRuntime:
                     f'{turn_id}-process-{phase}', json.dumps(body, ensure_ascii=False).encode(),
                     kind='dialogue_runtime')
         if raw_phase in ('thread', 'turn'):
-            bind_thread(self.store, self.runtime, event)
+            from plumb.persistence.write_gate import RepositoryBusy
+
+            try:
+                bind_thread(self.store, self.runtime, event)
+            except RepositoryBusy:
+                pass
         return reference
 
     def _message(self, event):
@@ -429,15 +461,12 @@ def stream_frames(evidence, conversation_id, cursors=None):
         if turn_id in jsonl_turns:
             continue
         cutoff = initial_cursors.get(turn_id, 0)
-        for sequence, identifier in rows:
-            if sequence <= cutoff:
-                continue
-            body = json.loads(evidence.read_conversation(conversation_id, identifier))
-            cursors[turn_id] = max(cursors.get(turn_id, 0), sequence)
+        for sequence, body in read_legacy_frames(
+            directory, turn_id, rows, cutoff, lambda ident: evidence.read_conversation(conversation_id, ident),
+        ):
+            cursors[turn_id] = sequence
             projected = _project_dialogue_frame(body, sequence)
             if projected is not None:
                 frames.append(projected)
     frames.sort(key=lambda row: (row.get('wall') or 0, row['session_id'], row['seq']))
-    for frame in frames:
-        cursors[frame['session_id']] = max(cursors.get(frame['session_id'], 0), frame['seq'])
     return {'events': frames, 'cursors': cursors}

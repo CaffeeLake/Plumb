@@ -122,7 +122,7 @@ def run(service, task_id):
         raise ValueError('Task was not created through the single-expert debug entrypoint.')
     with task_dispatch_lock(service._store, task_id):
         if service._store.load_task(task_id).record.status == statuses.RUNNING:
-            service.reset_provider_quota_circuit()
+            service.reset_provider_quota_circuit(task_id=task_id)
         while True:
             result = service._kernel.run_round(task_id, prepare_environment=False)
             if execution_block_reason(service._store, task_id):
@@ -131,6 +131,9 @@ def run(service, task_id):
             if not pending and not service._kernel.has_active(task_id):
                 break
             if pending and not service._kernel.has_active(task_id) and not result.dispatched:
+                if result.scheduling_wait or (result.waiting and service._kernel.has_startup_retry(task_id)):
+                    service._kernel.wait_for_activity(task_id)
+                    continue
                 raise RuntimeError('Debug expert work is waiting for an unresolved prerequisite.')
         _finish_task(service, task_id)
     return service.report(task_id)

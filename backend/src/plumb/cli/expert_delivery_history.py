@@ -91,13 +91,30 @@ def _record_block(kind, row, agent_id, expanded):
         lines.append(row['reason'])
     if row.get('source_delivery_id'):
         lines.append(tr('关联原提交：', 'Source delivery: ') + row['source_delivery_id'])
-    raw = json.dumps(row, ensure_ascii=False, indent=2)
-    lines.append(_literal(raw) if key in expanded else tr(
-        'Enter 查看原提交、宿主检查、逐项反馈与修订原文。',
-        'Enter to view submission, host checks, itemized feedback & revision JSON.',
-    ))
+    is_expanded = key in expanded
+    if is_expanded:
+        display_row = (
+            {**row, 'raw_output': row['output']}
+            if kind == 'delivery' and 'raw_output' not in row and 'output' in row
+            else row
+        )
+        raw = json.dumps(display_row, ensure_ascii=False, indent=2)
+        lines.append(_literal(raw))
+        search_text = raw
+    else:
+        lines.append(tr(
+            'Enter 查看原提交、宿主检查、逐项反馈与修订原文。',
+            'Enter to view submission, host checks, itemized feedback & revision JSON.',
+        ))
+        search_text = ' '.join(
+            str(part) for part in (
+                identifier, row.get('session_id'), row.get('agent_id'),
+                row.get('disposition'), row.get('kind'), row.get('reason'),
+                row.get('source_delivery_id'), row.get('review_delivery_id'),
+            ) if part
+        )
     block = _block(key, '\n\n'.join(lines))
-    block.update(expandable=True, expanded=key in expanded, search_text=raw)
+    block.update(expandable=True, expanded=is_expanded, search_text=search_text)
     if kind == 'delivery' and row.get('agent_id') == agent_id:
         block['artifacts'] = [{'reference': item['artifact_ref'], 'name': item.get('relative_path') or item['artifact_ref'],
                                'status': 'submitted'} for item in row.get('artifacts', ())]

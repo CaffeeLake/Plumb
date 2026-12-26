@@ -37,7 +37,12 @@ def admission_problem(kernel, store, task_id, *, role='expert', work=None):
         return AdmissionProblem(reason)
     if reason := retry_wait_reason(store, task_id, work, now):
         return AdmissionProblem(reason, automatic_wait=True)
-    reason = capacity_reason(store, task_id, kernel.scheduling, role=role, work=work, now=now)
+    eff_policy = (
+        kernel.effective_scheduling_policy(task_id)
+        if callable(getattr(kernel, 'effective_scheduling_policy', None))
+        else kernel.scheduling
+    )
+    reason = capacity_reason(store, task_id, eff_policy, role=role, work=work, now=now)
     if not reason:
         return None
     if (reason.startswith('Yielding target_lane ')

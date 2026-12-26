@@ -386,6 +386,47 @@ def _box_frame(
     return lines
 
 
+def _pending_card_action_rows(card: PendingInteractionCard, inner_w: int, *, focused: bool) -> list[FragmentLine]:
+    prefix_frag = ('class:text.muted', tr('  操作：', '  Actions: '))
+    btn_frags: list[tuple[str, str]] = []
+    for action in card.actions:
+        key_label = {'enter': '↵', 'e': 'E', 'd': 'D'}.get(action.key, action.key.upper())
+        style = (
+            'class:work.active' if action.primary
+            else 'class:state.danger' if action.destructive
+            else 'class:evidence.candidate'
+        )
+        btn_text = f'[ {key_label} {action.label} ]  '
+        max_btn_w = max(8, inner_w - 2)
+        if cell_width(btn_text) > max_btn_w:
+            clipped_lbl = clip_cells(action.label, max(2, max_btn_w - cell_width(f'[ {key_label}  ]')))
+            btn_text = f'[ {key_label} {clipped_lbl} ]'
+        btn_frags.append((style, btn_text))
+    base_w = cell_width(prefix_frag[1]) + sum(cell_width(t) for _, t in btn_frags)
+    if base_w <= inner_w:
+        line: FragmentLine = [prefix_frag, *btn_frags]
+        if not focused:
+            tail_hint = ('class:text.subtle', tr('（下方可先继续聊天）', '(chat stays open below)'))
+            if base_w + cell_width(tail_hint[1]) <= inner_w:
+                line.append(tail_hint)
+        return [line]
+    out: list[FragmentLine] = []
+    cur_line: FragmentLine = [prefix_frag]
+    cur_w = cell_width(prefix_frag[1])
+    for style, btxt in btn_frags:
+        bw = cell_width(btxt)
+        if (len(cur_line) > 1 or cur_w > 2) and cur_w + bw > inner_w:
+            out.append(cur_line)
+            cur_line = [('class:text.muted', '  '), (style, btxt)]
+            cur_w = 2 + bw
+        else:
+            cur_line.append((style, btxt))
+            cur_w += bw
+    if cur_line:
+        out.append(cur_line)
+    return out
+
+
 def _render_pending_card(deck: CardDeckController, cols: int) -> list[FragmentLine]:
     raw_card = deck.current_card
     assert raw_card is not None
@@ -396,10 +437,7 @@ def _render_pending_card(deck: CardDeckController, cols: int) -> list[FragmentLi
         if len(deck.cards) > 1
         else ''
     )
-    title = tr(
-        f'✋ 需要你确认 {counter} · {card.title}'.strip(),
-        f'✋ Action Required {counter} · {card.title}'.strip(),
-    )
+    title = tr(f'✋ 需要你确认 {counter} · {card.title}'.strip(), f'✋ Action Required {counter} · {card.title}'.strip())
     right_tag = (
         tr('已聚焦 · 按方向键/回车操作', 'Focused · arrows / Enter')
         if deck.focused
@@ -419,19 +457,7 @@ def _render_pending_card(deck: CardDeckController, cols: int) -> list[FragmentLi
     rows.append([('class:text.primary', '  ' + clip_cells(card.summary, cols - 6))])
     for detail in card.detail_lines[:2]:
         rows.append([('class:text.muted', '  ' + clip_cells(detail, cols - 6))])
-    action_frags: FragmentLine = [('class:text.muted', tr('  操作：', '  Actions: '))]
-    for action in card.actions:
-        key_label = {'enter': '↵', 'e': 'E', 'd': 'D'}.get(action.key, action.key.upper())
-        # Keep emerald green (verdict.ok) 100% exclusive to verified Goal & reviewed Formal Report!
-        style = (
-            'class:work.active' if action.primary
-            else 'class:state.danger' if action.destructive
-            else 'class:evidence.candidate'
-        )
-        action_frags.append((style, f'[ {key_label} {action.label} ]  '))
-    if not deck.focused:
-        action_frags.append(('class:text.subtle', tr('（下方可先继续聊天）', '(chat stays open below)')))
-    rows.append(action_frags)
+    rows.extend(_pending_card_action_rows(card, max(14, cols - 2), focused=deck.focused))
     return _box_frame(title, rows, cols=cols, border_style=border_style, title_style=title_style, right_tag=right_tag)
 
 
@@ -571,7 +597,7 @@ def _render_hotkey_help(cols: int) -> list[FragmentLine]:
          ('class:key.cap', tr('空框 ↑ ', 'Empty ↑ ')), ('class:key.desc', tr('修改排队消息 / 历史输入', 'Edit queued / history'))],
         [('class:key.cap', '  Esc '), ('class:key.desc', tr('关闭面板 / 停止本次回复 ', 'Close overlay / stop  ')),
          ('class:key.cap', 'Ctrl+C '), ('class:key.desc', tr('暂停研究或安全清理并退出', 'Pause or safe cleanup exit'))],
-        [('class:key.cap', tr('  / 命令 ', '  / cmds ')), ('class:key.desc', '/new /resume /goal /inspect /report /config /continue /pause /onboard /lang /stop /exit')],
+        [('class:key.cap', tr('  / 命令 ', '  / cmds ')), ('class:key.desc', '/new /resume /goal /inspect /report /config /continue /pause /doctor /onboard /lang /stop /exit')],
         [('class:text.muted', tr('  提示：发送以 / 开头的普通文本请用 // 转义 · 按 Esc 或 ? 关闭提示',
                                  '  Tip: prefix literal /-messages with // · Press Esc or ? to dismiss'))],
     ]

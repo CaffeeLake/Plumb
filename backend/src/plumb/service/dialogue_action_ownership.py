@@ -1,5 +1,6 @@
 """An interrupted control request is visible uncertainty, never permission to replay it."""
 
+from plumb.contracts.callable_compat import supports_kwarg
 from plumb.persistence.session_runtime import execution_lock
 from plumb.persistence.source_runtime import RuntimeBusy
 
@@ -9,15 +10,28 @@ def action_lock(service, conversation_id):
 
 
 def reconcile_action_claims(service, conversation_id):
+    repo = service._store._repo
+    if supports_kwarg(repo.list_collection, 'conversation_id'):
+        pre = repo.list_collection(
+            'conversation_actions', conversation_id=conversation_id, status='applying',
+        )
+    else:
+        pre = [
+            row for row in repo.list_collection('conversation_actions')
+            if row[1].get('conversation_id') == conversation_id and row[1].get('status') == 'applying'
+        ]
+    if not pre:
+        return
     try:
         with action_lock(service, conversation_id):
-            with service._store.transaction() as store:
-                try:
-                    rows = store._repo.list_collection(
+            with service._store.transaction(label='dialogue.reconcile_action_claims') as store:
+                tx_repo = store._repo
+                if supports_kwarg(tx_repo.list_collection, 'conversation_id'):
+                    rows = tx_repo.list_collection(
                         'conversation_actions', conversation_id=conversation_id, status='applying',
                     )
-                except TypeError:
-                    rows = store._repo.list_collection('conversation_actions')
+                else:
+                    rows = tx_repo.list_collection('conversation_actions')
                 for identifier, body, revision in rows:
                     if body['conversation_id'] == conversation_id and body['status'] == 'applying':
                         _uncertain(store, identifier, body, revision)

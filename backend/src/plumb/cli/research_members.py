@@ -84,21 +84,25 @@ _PHASES = {
     'accepted': '交付已接纳', 'completed': '工单已完成', 'reviewing': '等待独审',
     'review_running': '独审中',
     'planned': '等待调度', 'rework': '补充交付', 'startup_retry': '等待重启',
-    'provider_retry': '等待服务恢复', 'format_repair': '等待交付纠正',
+    'provider_retry': '等待服务恢复', 'storage_retry': '存储繁忙退避中',
+    'format_repair': '等待交付纠正',
     'format_repair_running': '正在纠正交付',
     'format_blocked': '交付格式阻塞', 'running': '研究中', 'idle': '等待工作',
     'stage_recorded': '前置已取得，报告待验收', 'replaced': '已有替代工单',
-    'cleanup_pending': '清理待确认',
+    'cleanup_pending': '清理待确认', 'settlement_busy_pending': '收尾回执待落库',
+    'halted': '随任务挂起',
 }
 _PHASES_EN = {
     'accepted': 'Accepted', 'completed': 'Completed', 'reviewing': 'Awaiting Review',
     'review_running': 'Reviewing',
     'planned': 'Planned', 'rework': 'Needs Rework', 'startup_retry': 'Startup Retry',
-    'provider_retry': 'Rate-Limit Retry', 'format_repair': 'Format Repair',
+    'provider_retry': 'Rate-Limit Retry', 'storage_retry': 'DB Busy Retry',
+    'format_repair': 'Format Repair',
     'format_repair_running': 'Repairing Format',
     'format_blocked': 'Format Blocked', 'running': 'Running', 'idle': 'Idle',
     'stage_recorded': 'Stage Recorded', 'replaced': 'Superseded',
-    'cleanup_pending': 'Awaiting Cleanup',
+    'cleanup_pending': 'Awaiting Cleanup', 'settlement_busy_pending': 'Receipt Pending',
+    'halted': 'Task Halted',
     '规划中': 'Planning', '等待评估建议': 'Awaiting Assessment',
 }
 
@@ -144,17 +148,25 @@ def member_status(agent, state=None):
 
 def member_phase(agent, state=None):
     """Keep task controls and current work facts shared by every member view."""
+    if agent.get('settlement_busy_pending') and not agent.get('task_cleanup_blocked'):
+        return 'settlement_busy_pending'
     state = {'status': agent.get('task_status'), **(state or {})}
     work = _current_work(agent)
     phase = _owned_phase(agent, work)
     task_status = state.get('status')
     stopped = task_status in ('paused', 'pausing', 'cancelled', 'cancelling', 'blocked', 'failed')
     if stopped and phase not in ('accepted', 'completed', 'replaced', 'cancelled', 'skipped'):
-        phase = task_status
         cleanup = state.get('cleanup_pending') or {}
         owned_cleanup = cleanup.get('blocked') and not cleanup.get('dependency_only')
         if agent.get('task_cleanup_blocked') or owned_cleanup:
             return 'cleanup_pending'
+        if (
+            task_status in ('blocked', 'failed')
+            and agent.get('role') != 'lead'
+            and (work.get('halted_by_task') is True or phase == 'idle')
+        ):
+            return 'halted'
+        phase = task_status
     if phase == 'running' and work.get('exit_review_for'):
         phase = 'review_running'
     if agent.get('role') == 'lead':
@@ -191,13 +203,13 @@ def member_category(phase):
         return 'reviewing'
     if phase in ('accepted', 'completed'):
         return 'completed'
-    if phase in ('paused', 'pausing', 'cancelling', 'cleanup_pending'):
+    if phase in ('paused', 'pausing', 'cancelling', 'cleanup_pending', 'halted'):
         return 'paused'
     if phase in ('blocked', 'failed', 'format_blocked'):
         return 'blocked'
     if phase in ('pending', 'planned', 'waiting', 'runtime_prerequisite', 'external_input', 'host_control',
-                 'research_input', 'rework', 'startup_retry', 'provider_retry',
-                 'format_repair', 'stage_recorded', '等待评估建议'):
+                 'research_input', 'rework', 'startup_retry', 'provider_retry', 'storage_retry',
+                 'format_repair', 'stage_recorded', 'settlement_busy_pending', '等待评估建议'):
         return 'waiting'
     return 'other'
 

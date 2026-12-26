@@ -16,6 +16,7 @@ from plumb.executor.session_lease import (
     maybe_extend_session_lease,
     record_lease_progress,
 )
+from plumb.persistence.write_gate import RepositoryBusy, tool_busy_response
 
 MAX_PROTOCOL_FAILURES = 12
 SAME_ARGUMENT_FAILURE_LIMIT = 10
@@ -25,6 +26,7 @@ LOCAL_READONLY_TOOLS = frozenset({'plumb_session_read', 'plumb_docs_read', 'plum
 MAX_FINALIZATION_STAGING_CALLS = 16
 MAX_EXPERT_READONLY_CALLS = 160
 MAX_NORMAL_STAGING_CALLS = 64
+MAX_BUSY_QUOTA_REFUNDS = 3
 
 _ACTIVE_RUNTIME_LOCAL = threading.local()
 
@@ -121,6 +123,7 @@ def answer_tool(runtime, message):
     )
     exempt_budget = False
     staging_allowance_exhausted = False
+    incremented_attr = None
     current_count = int(getattr(runtime, 'tool_calls_count', 0))
     over_budget = isinstance(max_calls, int) and max_calls > 0 and (current_count + 1) > max_calls
     if over_budget and maybe_extend_session_lease(runtime, trigger='tool_budget'):
@@ -130,6 +133,7 @@ def answer_tool(runtime, message):
         used_staging = int(getattr(runtime, 'finalization_staging_calls', 0))
         if used_staging < MAX_FINALIZATION_STAGING_CALLS:
             runtime.finalization_staging_calls = used_staging + 1
+            incremented_attr = 'finalization_staging_calls'
             exempt_budget = True
         else:
             staging_allowance_exhausted = True
@@ -137,15 +141,18 @@ def answer_tool(runtime, message):
         used_normal_staging = int(getattr(runtime, 'normal_staging_calls', 0))
         if used_normal_staging < MAX_NORMAL_STAGING_CALLS:
             runtime.normal_staging_calls = used_normal_staging + 1
+            incremented_attr = 'normal_staging_calls'
             exempt_budget = True
     elif is_local_readonly and not over_budget:
         used_readonly = int(getattr(runtime, 'readonly_tool_calls_count', 0))
         if used_readonly < MAX_EXPERT_READONLY_CALLS:
             runtime.readonly_tool_calls_count = used_readonly + 1
+            incremented_attr = 'readonly_tool_calls_count'
             exempt_budget = True
     counted_tool_call = not exempt_budget and not (staging_allowance_exhausted and is_finalizing)
     if counted_tool_call:
         runtime.tool_calls_count = current_count + 1
+        incremented_attr = 'tool_calls_count'
     if staging_allowance_exhausted and is_finalizing:
         soft_output = {
             'status': 'tool_budget_exhausted',
@@ -252,6 +259,16 @@ def answer_tool(runtime, message):
         _pop_active_runtime(budget_stack)
         runtime.in_host_tool_call = False
         runtime.last_turn_activity = time.monotonic()
+    if (isinstance(output, dict)
+            and output.get('code') == 'repository_busy'
+            and output.get('retryable') is True):
+        refunded = int(getattr(runtime, '_busy_quota_refunds', 0))
+        if refunded < MAX_BUSY_QUOTA_REFUNDS:
+            runtime._busy_quota_refunds = refunded + 1
+            if incremented_attr:
+                setattr(runtime, incremented_attr, max(0, int(getattr(runtime, incremented_attr, 0)) - 1))
+            if counted_lab_op:
+                runtime.lab_op_calls = max(0, int(getattr(runtime, 'lab_op_calls', 0)) - 1)
     record_lease_progress(runtime, tool_name, params.get('arguments'), output, success=success)
     view = model_result(params.get('tool'), output, request.tool_result_projection)
     view = _attach_soft_budget_notice(
@@ -347,6 +364,9 @@ def _call_tool(request, params):
         success = output.get('status') not in ('failed', 'blocked', 'cancelled')
     except ToolArgumentError as error:
         output = error.result()
+        success = False
+    except RepositoryBusy as error:
+        output = tool_busy_response(str(error))
         success = False
     except (ValueError, KeyError, TypeError) as error:
         output = {'error': str(error)}

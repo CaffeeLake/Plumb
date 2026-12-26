@@ -25,7 +25,25 @@ def materialize(store, ids, task_id, report):
         elif kind == 'constrained_report_published':
             previous = ev
     if previous and previous.get('publication_basis') == payload:
-        return _summary(previous)
+        prev_paths = (
+            previous.get('report_path'),
+            previous.get('coverage_limits_path'),
+            previous.get('continuation_contract_path'),
+        )
+        if all(isinstance(p, str) and p and Path(p).is_file() for p in prev_paths):
+            return _summary(previous)
+        if all(isinstance(p, str) and p for p in prev_paths):
+            try:
+                Path(prev_paths[0]).parent.mkdir(parents=True, exist_ok=True)
+                prev_pub = {k: v for k, v in previous.items() if k not in ('kind', 'publication_basis', 'id')}
+                Path(prev_paths[0]).write_text(_markdown(prev_pub), encoding='utf-8')
+                Path(prev_paths[1]).write_text(_coverage(prev_pub), encoding='utf-8')
+                Path(prev_paths[2]).write_text(
+                    json.dumps(prev_pub, ensure_ascii=False, indent=2) + '\n', encoding='utf-8',
+                )
+                return _summary(previous)
+            except OSError:
+                pass
     identifier = ids.mint('evt')
     directory = (Path(store.sessions_root) / 'deliverables' / task.product_id / task_id
                  / 'constrained_report' / identifier)

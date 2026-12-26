@@ -127,20 +127,24 @@ def assess(delivery, work, evidence, store):
 
 def cleanup_confirmed(store, task_id, evidence, *, work_ids=None, include_applications=True):
     from plumb.kernel import statuses
+    from plumb.kernel.attempt_execution import session_cleanup_confirmed_with_store
     from plumb.kernel.retry_receipts import recovery_blocker
-    from plumb.persistence.session_runtime import SessionRuntime
 
     sessions = [body for _, body, _ in store._repo.list_collection('sessions', task_id=task_id)
                 if work_ids is None or body['work_order_id'] in work_ids]
     if evidence is None or any(row['status'] == statuses.SESSION_RUNNING for row in sessions):
         return False
     session_ids = {row['session_id'] for row in sessions}
-    if any(not SessionRuntime(evidence, task_id, sid).cleanup_receipt()['cleanup_confirmed']
-           for sid in session_ids):
+    if any(
+        not session_cleanup_confirmed_with_store(
+            store, evidence, task_id, sid, include_applications=include_applications,
+        )
+        for sid in session_ids
+    ):
         return False
     collections = ('application_resources', 'lab_operations') if include_applications else ('lab_operations',)
     for collection in collections:
-        if any(not row.get('cleanup_confirmed') for _, row, _ in
+        if any(row.get('cleanup_confirmed') is not True for _, row, _ in
                store._repo.list_collection(collection, task_id=task_id)
                if work_ids is None or row.get('session_id') in session_ids):
             return False

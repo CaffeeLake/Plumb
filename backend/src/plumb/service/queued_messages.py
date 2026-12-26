@@ -33,8 +33,9 @@ def edit_message(service, conversation_id, message_id, text, *, submission_id):
                    'reason': '用户在认领前编辑了消息；原文保留，由明确的新消息取代。'}
         store._repo.save(MESSAGES, message_id, updated, message_revision)
         _touch_conversation(store, conversation, revision, now)
-        provider_id = getattr(getattr(service._kernel, 'scheduling', None), 'provider_id', None) or 'default'
-        clear_quota_circuit(store, provider_id)
+        from plumb.persistence.provider_cooldown import effective_service_provider_id
+
+        clear_quota_circuit(store, effective_service_provider_id(service, conversation.get('task_id')))
         return replacement
 
 

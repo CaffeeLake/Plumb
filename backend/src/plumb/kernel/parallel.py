@@ -38,10 +38,40 @@ class ParallelSessions:
             self._completed[task_id].append(completion)
             self._condition.notify_all()
 
+    def peek_completed(self, task_id):
+        with self._condition:
+            return tuple(self._completed.get(task_id, ()))
+
     def take_completed(self, task_id):
         with self._condition:
             completed = tuple(self._completed.pop(task_id, ()))
         return completed
+
+    def restore_completed(self, task_id, items):
+        items_tuple = tuple(items or ())
+        if not items_tuple:
+            return
+        with self._condition:
+            queue = self._completed[task_id]
+            existing_sids = {c.session_id for c in queue if c.session_id}
+            existing_keys = {
+                (c.work_order_id, c.disposition, id(c.error))
+                for c in queue
+                if not c.session_id
+            }
+            for item in reversed(items_tuple):
+                if item.session_id:
+                    if item.session_id in existing_sids:
+                        continue
+                    existing_sids.add(item.session_id)
+                else:
+                    key = (item.work_order_id, item.disposition, id(item.error))
+                    if key in existing_keys:
+                        continue
+                    existing_keys.add(key)
+                queue.appendleft(item)
+            if queue:
+                self._condition.notify_all()
 
     def has_owned(self, task_id):
         with self._condition:

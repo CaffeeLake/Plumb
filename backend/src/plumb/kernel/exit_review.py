@@ -162,6 +162,8 @@ def _original_refs(work, output):
 
 def settle_exit_reviews(store, ids, task_id, *, max_attempts=3, evidence=None):
     """Pause/stop win the same transaction; old reviews never settle a newer attempt."""
+    from plumb.kernel.port_publication import defer_port_disk_exports
+
     orders_pre = store.list_work_orders(task_id)
     if not any(
         row.record.exit_review_for
@@ -169,32 +171,33 @@ def settle_exit_reviews(store, ids, task_id, *, max_attempts=3, evidence=None):
         for row in orders_pre
     ):
         return
-    with store.transaction() as transaction:
-        if execution_block_reason(transaction, task_id):
-            return
-        events = transaction.list_events(task_id, kinds=('expert_exit_review_settled',))
-        # Legacy settlements could reject a replacement audit as inactive when the
-        # source was blocked by the prior reviewer's protocol failure. Those rows are
-        # recoverable without a model call; let the new source-state rule re-evaluate
-        # exactly those reviews while all other settled reviews remain immutable.
-        inactive = {row['review_work_order_id'] for row in events
-                    if row.get('kind') == 'expert_exit_review_settled'
-                    and row.get('reason') == 'Review belongs to an inactive source attempt.'}
-        settled = {row['review_work_order_id'] for row in events
-                   if row.get('kind') == 'expert_exit_review_settled'} - inactive
-        for stored in transaction.list_work_orders(task_id):
-            review = stored.record
-            if not review.exit_review_for or review.work_order_id in settled:
-                continue
-            if (review.work_order_id in inactive
-                    and not _source_current(transaction.load_work_order(review.exit_review_for).record, review)):
-                continue
-            if review.status in (statuses.COMPLETED, statuses.BLOCKED):
-                _settle_review(transaction, ids, review, max_attempts, evidence=evidence)
-        from plumb.kernel.review_protocol_recovery import recover_interim_reviews
+    with defer_port_disk_exports(store, evidence, ids):
+        with store.transaction() as transaction:
+            if execution_block_reason(transaction, task_id):
+                return
+            events = transaction.list_events(task_id, kinds=('expert_exit_review_settled',))
+            # Legacy settlements could reject a replacement audit as inactive when the
+            # source was blocked by the prior reviewer's protocol failure. Those rows are
+            # recoverable without a model call; let the new source-state rule re-evaluate
+            # exactly those reviews while all other settled reviews remain immutable.
+            inactive = {row['review_work_order_id'] for row in events
+                        if row.get('kind') == 'expert_exit_review_settled'
+                        and row.get('reason') == 'Review belongs to an inactive source attempt.'}
+            settled = {row['review_work_order_id'] for row in events
+                       if row.get('kind') == 'expert_exit_review_settled'} - inactive
+            for stored in transaction.list_work_orders(task_id):
+                review = stored.record
+                if not review.exit_review_for or review.work_order_id in settled:
+                    continue
+                if (review.work_order_id in inactive
+                        and not _source_current(transaction.load_work_order(review.exit_review_for).record, review)):
+                    continue
+                if review.status in (statuses.COMPLETED, statuses.BLOCKED):
+                    _settle_review(transaction, ids, review, max_attempts, evidence=evidence)
+            from plumb.kernel.review_protocol_recovery import recover_interim_reviews
 
-        recover_interim_reviews(transaction, ids, task_id, evidence)
-        _degrade_unrecoverable_review_protocol_failures(transaction, ids, task_id, evidence=evidence)
+            recover_interim_reviews(transaction, ids, task_id, evidence)
+            _degrade_unrecoverable_review_protocol_failures(transaction, ids, task_id, evidence=evidence)
 
 
 def _degrade_unrecoverable_review_protocol_failures(store, ids, task_id, *, evidence=None):
@@ -324,16 +327,14 @@ def _publish_vulnerability_registry(store, ids, source, evidence):
     if (source.expert_id != 'dynamic_prober'
             or source.acceptance_scope != ACCEPTANCE_SCOPE_RESEARCH or source.exit_review_for):
         return
-    from plumb.kernel.validated_vulnerability_registry import (
-        build_validated_vulnerability_registry, write_validated_vulnerability_registry,
-    )
+    from plumb.kernel.port_publication import _schedule_vuln_registry, current_dag_epoch
 
     product_id = store.load_task(source.task_id).record.product_id
-    rows = build_validated_vulnerability_registry(store, evidence, product_id=product_id)
-    receipt = write_validated_vulnerability_registry(
-        rows, sessions_root=store.sessions_root, product_id=product_id)
-    store.append_event(ids.mint('evt'), {**receipt, 'task_id': source.task_id,
-        'work_order_id': source.work_order_id, 'simulation': True})
+    if product_id:
+        _schedule_vuln_registry(
+            store, evidence, ids, source,
+            product_id=product_id, epoch=current_dag_epoch(store, source.task_id),
+        )
 
 
 def _source_current(source, review):

@@ -25,7 +25,7 @@ def agent_lane(work, store):
 def lane_busy(store, task_id, lane):
     return any(body['task_id'] == task_id and body['lane'] == lane
                and (body.get('active_session_id') is not None or body.get('active_dialogue_turn_id') is not None)
-               for _, body, _ in store._repo.list_collection(AGENTS))
+               for _, body, _ in store._repo.list_collection(AGENTS, task_id=task_id))
 
 
 def prepare_agent(store, ids, session_id, expert_id):
@@ -52,7 +52,7 @@ def prepare_agent(store, ids, session_id, expert_id):
             lane = ('format:' + record.logical_delivery_id if record.repair_of_session_id and not owner
                     else agent_lane(work.record, transaction) if work else expert_id)
             candidates = [(body, revision) for _, body, revision
-                          in transaction._repo.list_collection(AGENTS)
+                          in transaction._repo.list_collection(AGENTS, task_id=task.task_id)
                           if body['task_id'] == task.task_id and body['lane'] == lane]
             if candidates:
                 agent, revision = candidates[0]
@@ -121,27 +121,53 @@ def _route_thread(agent, session, *, preserve_thread=False):
 
 
 def bind_runtime(store, session_id, event):
-    if not (event.get('thread_id') or event.get('turn_id')):
+    fields = {name: event[name] for name in ('thread_id', 'turn_id') if event.get(name)}
+    if not fields:
         return
-    with store.transaction() as transaction:
+    repo = getattr(store, '_repo', None)
+    in_tx = callable(getattr(repo, '_active_transaction', None)) and repo._active_transaction() is not None
+    if not in_tx and callable(getattr(store, 'load_session', None)) and callable(getattr(repo, 'load', None)):
+        snap_sess = store.load_session(session_id)
+        if snap_sess is not None:
+            if snap_sess.record.agent_id is None:
+                return
+            loaded_agent = repo.load(AGENTS, snap_sess.record.agent_id)
+            if isinstance(loaded_agent, tuple) and len(loaded_agent) == 2 and isinstance(loaded_agent[0], dict):
+                snap_agent = loaded_agent[0]
+                if snap_agent.get('active_session_id') != session_id:
+                    return
+                sess_same = all(getattr(snap_sess.record, k, None) == v for k, v in fields.items())
+                next_contract = event.get('tool_contract', snap_agent.get('tool_contract'))
+                agent_same = (
+                    'thread_id' not in fields
+                    or (
+                        snap_agent.get('thread_id') == fields['thread_id']
+                        and snap_agent.get('tool_contract') == next_contract
+                    )
+                )
+                if sess_same and agent_same:
+                    return
+    with store.transaction(label='agents.bind_runtime') as transaction:
         session = transaction.load_session(session_id)
-        if session.record.agent_id is None:
+        if session is None or session.record.agent_id is None:
             return
         agent, revision = transaction._repo.load(AGENTS, session.record.agent_id)
         # A delayed callback may describe an old attempt, but must never retarget its successor.
         if agent['active_session_id'] != session_id:
             return
-        fields = {name: event[name] for name in ('thread_id', 'turn_id') if event.get(name)}
-        transaction.save_session(Stored(replace(session.record, **fields), session.revision))
+        if any(getattr(session.record, k, None) != v for k, v in fields.items()):
+            transaction.save_session(Stored(replace(session.record, **fields), session.revision))
         if 'thread_id' in fields:
-            history = list(agent.get('prior_threads', []))
-            previous = agent.get('thread_id')
-            if previous and previous != fields['thread_id']:
-                history.append({'thread_id': previous, 'before_session_id': session_id,
-                                'tool_contract': agent.get('tool_contract')})
-            transaction._repo.save(AGENTS, agent['agent_id'],
-                {**agent, 'thread_id': fields['thread_id'], 'prior_threads': history,
-                 'tool_contract': event.get('tool_contract', agent.get('tool_contract'))}, revision)
+            next_contract = event.get('tool_contract', agent.get('tool_contract'))
+            if agent.get('thread_id') != fields['thread_id'] or agent.get('tool_contract') != next_contract:
+                history = list(agent.get('prior_threads', []))
+                previous = agent.get('thread_id')
+                if previous and previous != fields['thread_id']:
+                    history.append({'thread_id': previous, 'before_session_id': session_id,
+                                    'tool_contract': agent.get('tool_contract')})
+                transaction._repo.save(AGENTS, agent['agent_id'],
+                    {**agent, 'thread_id': fields['thread_id'], 'prior_threads': history,
+                     'tool_contract': next_contract}, revision)
 
 
 def finish_agent(store, session_id):

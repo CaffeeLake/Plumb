@@ -107,7 +107,16 @@ class CodexExecutor(Executor):
         validate_request(request, 'exec')
         _reject_native_goal_exec(request)
         if request.dynamic_tools:
-            raise CodexError('Configured research tools require PLUMB_CODEX_TRANSPORT=app-server.')
+            raise CodexError(
+                'Configured research tools require PLUMB_CODEX_TRANSPORT=app-server.',
+                diagnostics={
+                    'phase': 'pre_start',
+                    'process_started': False,
+                    'turn_start_attempted': False,
+                    'retryable_startup': False,
+                    'error_kind': 'executor_capability_unsupported',
+                },
+            )
         reason = _preflight_reason(request)
         if reason is not None:
             return _unstarted_result(request.task_id, reason)
@@ -352,13 +361,40 @@ def _preflight_reason(request: SessionRequest) -> str | None:
         return 'cancelled'
     if request.timeout_s is not None:
         if isinstance(request.timeout_s, bool) or not isinstance(request.timeout_s, (int, float)) or not math.isfinite(request.timeout_s):
-            raise CodexError('Session timeout_s must be a finite number')
+            raise CodexError(
+                'Session timeout_s must be a finite number',
+                diagnostics={
+                    'phase': 'pre_start',
+                    'process_started': False,
+                    'turn_start_attempted': False,
+                    'retryable_startup': False,
+                    'error_kind': 'executor_config_invalid',
+                },
+            )
         if request.timeout_s <= 0:
             return 'timeout'
     if request.role not in ('expert', 'lead'):
-        raise CodexError('Unknown executor role')
+        raise CodexError(
+            'Unknown executor role',
+            diagnostics={
+                'phase': 'pre_start',
+                'process_started': False,
+                'turn_start_attempted': False,
+                'retryable_startup': False,
+                'error_kind': 'executor_config_invalid',
+            },
+        )
     if not request.scope.strip() or not request.allowed_read_roots:
-        raise CodexError('An explicit scope and allowed read roots are required')
+        raise CodexError(
+            'An explicit scope and allowed read roots are required',
+            diagnostics={
+                'phase': 'pre_start',
+                'process_started': False,
+                'turn_start_attempted': False,
+                'retryable_startup': False,
+                'error_kind': 'executor_config_invalid',
+            },
+        )
     return None
 
 
@@ -481,7 +517,16 @@ def _invoke(
             env=subprocess_environment(request, codex_home=codex_home),
         )
     except FileNotFoundError as error:
-        raise CodexError(f'Codex executable not found: {args[0]}') from error
+        raise CodexError(
+            f'Codex executable not found: {args[0]}',
+            diagnostics={
+                'phase': 'pre_start',
+                'process_started': False,
+                'turn_start_attempted': False,
+                'retryable_startup': False,
+                'error_kind': 'executor_config_invalid',
+            },
+        ) from error
     captured = {'stdout': bytearray(), 'stderr': bytearray()}
     try:
         _collect_process(process, prompt, request, deadline, guarded, captured)

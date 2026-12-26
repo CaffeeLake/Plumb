@@ -5,16 +5,18 @@ from plumb.kernel.execution import finish_stopped_task
 from plumb.kernel.store import Stored
 from plumb.kernel.pause import pause_request
 from plumb.service.recovery import _operator_stopped
-from plumb.service.scheduler import task_dispatch_lock
+from plumb.service.scheduler import REQUESTS, dispatch_needs_settlement, task_dispatch_lock
 from plumb.persistence.environment_state import invalidate
 from plumb.persistence.source_runtime import RuntimeBusy
 from plumb.kernel.replacement_failures import (
     continue_failed_work, materialize_operator_research_replacements,
     materialize_runtime_replacements,
 )
+from plumb.kernel.runtime_failures import PENDING_RETRY_WAIT_KINDS
 from plumb.kernel.runtime_recovery import (
     _deduplicate_auto_verify_work_orders,
     _reconcile_quota_circuits,
+    recover_startup_failures,
 )
 from plumb.workflow.conductor.planning_status import continue_planning
 
@@ -43,6 +45,11 @@ class TaskControls:
                                          review_work_order_id, reason)
 
     def pause(self, task_id, *, source='service', error_type=None):
+        from plumb.service.environment_changes import should_invalidate_environment_on_control
+
+        reconcile_pending = getattr(getattr(self, '_scheduler', None), 'reconcile_pending', None)
+        if callable(reconcile_pending):
+            reconcile_pending(task_id=task_id)
         request = pause_request(task_id, source, self._kernel._clock.now(), error_type)
         task = self._require_task(task_id).record
         if task.status not in (statuses.RUNNING, statuses.PAUSING):
@@ -59,8 +66,6 @@ class TaskControls:
                 _pause_queued(store, task_id)
         pre_mutating = False
         try:
-            from plumb.service.environment_changes import should_invalidate_environment_on_control
-
             pre_mutating = should_invalidate_environment_on_control(
                 self._store, task_id, include_uncleaned_ops=False,
             )
@@ -95,11 +100,49 @@ class TaskControls:
                     store.save_task(Stored(task.record.with_status(statuses.PAUSING), task.revision))
         return {**self.status(task_id), 'cleanup': cleanup}
 
+    def _pending_dispatch_receipt(self, task_id):
+        sched = getattr(self, '_scheduler', None)
+        iter_fn = getattr(sched, '_iter_pending_finals', None)
+        if not callable(iter_fn):
+            return None
+        for identifier, receipt in iter_fn(task_id=task_id):
+            loaded = self._store._repo.load(REQUESTS, identifier)
+            if loaded and loaded[0].get('task_id') == task_id and dispatch_needs_settlement(loaded[0]):
+                return receipt
+        return None
+
+    def _has_pending_settlement_receipts_for_task(self, task_id: str) -> bool:
+        if self._pending_dispatch_receipt(task_id):
+            return True
+        ev = getattr(self, '_evidence', None)
+        if ev is not None and callable(getattr(ev, 'exists', None)):
+            for sess in self._store.list_inflight_sessions():
+                if sess.record.task_id == task_id and ev.exists(task_id, f'{sess.record.session_id}-process-settlement_busy'):
+                    return True
+        return False
+
     def continue_task(self, task_id):
+        from plumb.contracts.i18n import tr
+
+        reconcile_pending = getattr(getattr(self, '_scheduler', None), 'reconcile_pending', None)
+        settled_finals = list(reconcile_pending(task_id=task_id) or ()) if callable(reconcile_pending) else []
         task = self._require_task(task_id).record
         self._require_execution_target(task_id)
         if _operator_stopped(self._store, task_id):
-            raise ValueError('An explicitly stopped task cannot reuse its authorization; use /new.')
+            raise ValueError(tr(
+                '已通过 /stop 明确终止的任务不能复用原授权；请使用 /new 开启新研究。',
+                'An explicitly stopped task cannot reuse its authorization; use /new.',
+            ))
+        if task.status == statuses.RUNNING:
+            # A finished worker releases the lock before its receipt can be written.
+            # Treating that request as orphaned would discard its recorded outcome.
+            receipt = self._pending_dispatch_receipt(task_id)
+            if receipt:
+                reason = tr(
+                    '调度回执仍待落库，请稍后重试 /continue。',
+                    'Dispatch receipt still pending. Retry /continue shortly.',
+                )
+                raise ValueError(f"{receipt['dispatch_error']} {reason}" if receipt.get('dispatch_error') else reason)
         if task.status == statuses.PAUSING:
             self.takeover(task_id, resume=False, enqueue_resume=False)
             task = self._require_task(task_id).record
@@ -108,17 +151,18 @@ class TaskControls:
             # must reconcile ownership first; the stop decision above still revokes authorization.
             recovered = self.takeover(task_id, resume=True, enqueue_resume=False)
             if not recovered['resumed']:
-                raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
+                raise ValueError(tr(
+                    '任务清理回执尚未确认，继续操作保持暂停；请先确认实验环境状态。',
+                    'Task cleanup is not confirmed; continuation remains stopped.',
+                ))
         elif task.status == statuses.PAUSED:
             self._continue_paused(task_id)
         elif task.status == statuses.PAUSING:
             pending_ops = [
                 row.get('operation_id')
                 for _k, row, _r in self._store._repo.list_collection('lab_operations', task_id=task_id)
-                if isinstance(row, dict) and row.get('cleanup_confirmed') is False and row.get('operation_id')
+                if isinstance(row, dict) and row.get('cleanup_confirmed') is not True and row.get('operation_id')
             ]
-            from plumb.contracts.i18n import tr
-
             ops_joined = ', '.join(pending_ops[:3])
             op_hint = tr(f'（未确认操作：{ops_joined}）', f' (unconfirmed ops: {ops_joined})') if pending_ops else ''
             raise ValueError(tr(
@@ -130,9 +174,44 @@ class TaskControls:
         elif task.status == statuses.RUNNING and self._has_orphaned_running_execution(task_id):
             recovered = self.takeover(task_id, resume=True, enqueue_resume=False)
             if not recovered['resumed']:
-                raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
+                raise ValueError(tr(
+                    '任务清理回执尚未确认，继续操作保持暂停；请先确认实验环境状态。',
+                    'Task cleanup is not confirmed; continuation remains stopped.',
+                ))
         elif task.status != statuses.RUNNING:
-            raise ValueError(f'Task is {task.status}; continuation is not available.')
+            settled_busy: list[str] = []
+            if task.status in (statuses.COMPLETED, statuses.BUDGET_EXHAUSTED):
+                if any(s.record.task_id == task_id for s in self._store.list_inflight_sessions()):
+                    from plumb.kernel.attempt_execution import reconcile_settlement_busy_sessions
+
+                    try:
+                        with task_dispatch_lock(self._store, task_id):
+                            settled_busy = list(reconcile_settlement_busy_sessions(self._kernel, task_id=task_id) or ())
+                    except Exception:
+                        settled_busy = []
+                if settled_finals or settled_busy:
+                    return {
+                        **self.status(task_id),
+                        'settlement_reconciled': True,
+                        'reconciled_invocations': [
+                            row['invocation_id']
+                            for row in settled_finals
+                            if isinstance(row, dict) and row.get('invocation_id')
+                        ],
+                        'runtime_replacements': [],
+                        'research_replacements': [],
+                        'material_rearmed': [],
+                        'rebound_dependents': [],
+                    }
+                if self._has_pending_settlement_receipts_for_task(task_id):
+                    raise ValueError(tr(
+                        '本地状态库写锁仍处于繁忙状态，收尾回执暂未完成落库；锁释放后将自动补齐，也可稍后重试 /continue。',
+                        'Local state DB write lock is still busy; pending finalization receipts could not be saved yet — retry /continue shortly once the lock clears.',
+                    ))
+            raise ValueError(tr(
+                f'当前任务状态为 {task.status}，无法继续执行。',
+                f'Task is {task.status}; continuation is not available.',
+            ))
         runtime_replacements = ()
         research_replacements = ()
         rebound_dependents = ()
@@ -141,7 +220,15 @@ class TaskControls:
             with self._store.transaction() as store:
                 if store.load_task(task_id).record.status == statuses.RUNNING and not _operator_stopped(store, task_id):
                     now = self._kernel._clock.now()
-                    _reconcile_quota_circuits(store, task_id, now, explicit_resume=True)
+                    from plumb.persistence.provider_cooldown import _UNSET
+
+                    cfg_pid = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None)
+                    base_ws = getattr(self._kernel, '_scheduling_ws_baseline', _UNSET)
+                    base_env = getattr(self._kernel, '_scheduling_env_baseline', _UNSET)
+                    _reconcile_quota_circuits(
+                        store, task_id, now, explicit_resume=True, configured_provider_id=cfg_pid,
+                        baseline_workspace_provider_id=base_ws, baseline_env_provider_id=base_env,
+                    )
                     from plumb.kernel.work_replacement import (
                         reconcile_settled_env_work,
                         reconcile_settled_prober_micro_batches,
@@ -188,25 +275,69 @@ class TaskControls:
             )) from None
 
     def _continue_paused_locked(self, task_id):
+        from plumb.contracts.i18n import tr
+
+        reconcile_pending = getattr(getattr(self, '_scheduler', None), 'reconcile_pending', None)
+        if callable(reconcile_pending):
+            reconcile_pending(task_id=task_id, already_locked=True)
         with self._store.transaction() as store:
             task = store.load_task(task_id)
             if task.record.status != statuses.PAUSED or _operator_stopped(store, task_id):
-                raise ValueError('Task state changed; continuation remains stopped.')
+                raise ValueError(tr(
+                    '任务状态已发生变化，继续操作未执行。',
+                    'Task state changed; continuation remains stopped.',
+                ))
             if any(row.record.task_id == task_id for row in store.list_inflight_sessions()):
-                raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
+                raise ValueError(tr(
+                    '任务清理回执尚未确认，继续操作保持暂停。',
+                    'Task cleanup is not confirmed; continuation remains stopped.',
+                ))
             resources = store._repo.list_collection('application_resources', task_id=task_id)
-            if any(row['task_id'] == task_id and not row.get('cleanup_confirmed', False)
+            if any(row['task_id'] == task_id and row.get('cleanup_confirmed') is not True
                    for _identifier, row, _revision in resources):
-                raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
-            lab = store._repo.list_collection('lab_operations', task_id=task_id, cleanup_confirmed=False)
-            if any(row['task_id'] == task_id and not row['cleanup_confirmed'] for _, row, _ in lab):
-                raise ValueError('Laboratory cleanup is not confirmed; continuation remains stopped.')
+                raise ValueError(tr(
+                    '应用资源清理回执尚未确认，继续操作保持暂停。',
+                    'Task cleanup is not confirmed; continuation remains stopped.',
+                ))
+            lab = store._repo.list_collection('lab_operations', task_id=task_id)
+            if any(row['task_id'] == task_id and row.get('cleanup_confirmed') is not True for _, row, _ in lab):
+                raise ValueError(tr(
+                    '实验节点清理回执尚未确认，继续操作保持暂停。',
+                    'Laboratory cleanup is not confirmed; continuation remains stopped.',
+                ))
+            from plumb.kernel.attempt_execution import has_unreconciled_task_failure_cleanups
+
+            if has_unreconciled_task_failure_cleanups(store, task_id):
+                raise ValueError(tr(
+                    '任务清理回执尚未确认，继续操作保持暂停。',
+                    'Task cleanup is not confirmed; continuation remains stopped.',
+                ))
             now = self._kernel._clock.now()
+            from plumb.kernel.environment_dispatch import should_invalidate_environment_on_control
+            from plumb.service.recovery import supersede_dormant_invocations
+
+            if should_invalidate_environment_on_control(store, task_id, include_uncleaned_ops=True):
+                invalidate(store, self._ids, task_id, '暂停恢复；继续动态研究前需重新检查服务就绪。')
+                task = store.load_task(task_id) or task
             self._reconcile_preparations(store, task_id)
-            _reconcile_quota_circuits(store, task_id, now, explicit_resume=True)
+            from plumb.persistence.provider_cooldown import _UNSET
+
+            cfg_pid = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None)
+            base_ws = getattr(self._kernel, '_scheduling_ws_baseline', _UNSET)
+            base_env = getattr(self._kernel, '_scheduling_env_baseline', _UNSET)
+            _reconcile_quota_circuits(
+                store, task_id, now, explicit_resume=True, configured_provider_id=cfg_pid,
+                baseline_workspace_provider_id=base_ws, baseline_env_provider_id=base_env,
+            )
             _deduplicate_auto_verify_work_orders(store, task_id)
             store.save_task(Stored(task.record.with_status(statuses.RUNNING), task.revision))
+            supersede_dormant_invocations(store, task_id)
             _requeue_paused(store, task_id)
+            recover_startup_failures(
+                store, self._evidence, task_id, now, explicit_resume=True,
+                ids=self._ids, configured_provider_id=cfg_pid,
+                baseline_workspace_provider_id=base_ws, baseline_env_provider_id=base_env,
+            )
             from plumb.workflow.conductor.plan_correction import release_running_correction
 
             release_running_correction(store, task_id, only_dead_session=True)
@@ -224,10 +355,22 @@ def _pause_queued(store, task_id):
 
 
 def _requeue_paused(store, task_id):
+    from dataclasses import replace
+    from plumb.kernel.lab_admission import admission_blockers
+    from plumb.kernel.runtime_failures import PENDING_QUEUE_WAIT_KINDS
+
+    has_lab_blockers = bool(admission_blockers(store, task_id))
     for work in store.list_work_orders(task_id):
         if work.record.status == statuses.PAUSED:
-            state = statuses.WAITING if work.record.waiting_for else statuses.PENDING
-            store.save_work_order(Stored(work.record.with_status(state), work.revision))
+            rec = work.record
+            if rec.waiting_for == 'lab_cleanup' and not has_lab_blockers:
+                rec = replace(rec, waiting_for='', wait_reason='')
+            state = (
+                statuses.WAITING
+                if rec.waiting_for and rec.waiting_for not in PENDING_QUEUE_WAIT_KINDS
+                else statuses.PENDING
+            )
+            store.save_work_order(Stored(rec.with_status(state), work.revision))
 
 
 def _rebind_replaced_dependents(store, ids, task_id):

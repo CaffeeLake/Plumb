@@ -42,7 +42,16 @@ def save(store, ids, state, *, text, phase=None, expert_id='', work_order_id='',
 
 def progress(store, ids, state, phase, text, expert_id='', work_order_id='', *,
              evidence_ids=None, operation=None):
-    identifier = ids.mint('evt')
+    if ids is not None:
+        identifier = ids.mint('evt')
+    else:
+        base = f"evt-env-{state['task_id']}-{state['generation']}"
+        identifier = base
+        seq = 1
+        repo = getattr(store, '_repo', None)
+        while repo is not None and callable(getattr(repo, 'load', None)) and repo.load('events', identifier) is not None:
+            seq += 1
+            identifier = f'{base}-{seq}'
     store.append_event(identifier, {
         'id': identifier, 'task_id': state['task_id'], 'kind': 'environment_progress',
         'stage': state['stage'], 'phase': phase, 'text': text,
@@ -55,12 +64,52 @@ def progress(store, ids, state, phase, text, expert_id='', work_order_id='', *,
 
 def invalidate(store, ids, task_id, reason, *, blocked=False, material_changed=False):
     with store.transaction() as transaction:
-        state = environment_for(transaction, task_id)
-        if state is None or (state['status'] != 'ready' and not blocked and not material_changed):
+        repo = getattr(transaction, '_repo', None)
+        grant_loaded = repo.load('lab_authorizations', task_id) if repo is not None else None
+        if grant_loaded is None and repo is not None:
+            grant_loaded = repo.load('task_capabilities', task_id)
+        grant = grant_loaded[0] if (isinstance(grant_loaded, tuple) and isinstance(grant_loaded[0], dict)) else {}
+        if grant.get('lab_observation'):
             return
-        state = {**state, 'stage': 'readiness', 'status': 'blocked' if blocked else 'planned',
-                 'generation': state['generation'] + 1, 'verification': None, 'blockers': [reason],
-                 'invalidated_reason': reason, 'needs_reverify': True}
+        has_ssh_node = bool(grant.get('node'))
+        has_expert_runtime_pkt = False
+        if has_ssh_node and repo is not None and callable(getattr(repo, 'list_collection', None)):
+            has_expert_runtime_pkt = any(
+                isinstance(row, dict)
+                and row.get('port_type') == 'RuntimeEnvState'
+                and row.get('status') in ('accepted', 'provisional')
+                and row.get('producer_expert_id') != 'host_deployment'
+                for _pid, row, _prev in repo.list_collection('port_packets', task_id=task_id)
+            )
+        state = environment_for(transaction, task_id)
+        if state is None:
+            if not (has_ssh_node and has_expert_runtime_pkt):
+                return
+            state = initialize(transaction, ids, task_id)
+        in_flight_readiness = (
+            state.get('stage') == 'readiness' and state.get('status') == 'running'
+        )
+        if (
+            state.get('status') != 'ready'
+            and state.get('service_ready') is not True
+            and not in_flight_readiness
+            and not blocked
+            and not material_changed
+            and not (has_ssh_node and has_expert_runtime_pkt)
+        ):
+            return
+        state = {
+            **state,
+            'stage': 'readiness',
+            'status': 'blocked' if blocked else 'planned',
+            'generation': state['generation'] + 1,
+            'verification': None,
+            'service_ready': False,
+            'active_verify_work_order_id': None,
+            'blockers': [reason],
+            'invalidated_reason': reason,
+            'needs_reverify': True,
+        }
         if lead_managed(state):
             state.update(stage='environment_observations', status='observed', blockers=[])
         if material_changed:

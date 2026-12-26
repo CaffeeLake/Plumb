@@ -34,8 +34,13 @@ def task_work_history(store, task_id, works, sessions, records, *, owners=None):
 
 
 def _delivery(row, owners):
-    return {**{key: row[key] for key in _DELIVERY_FIELDS if key in row},
-            'agent_id': owners.get(row['session_id'])}
+    payload = {
+        key: row[key]
+        for key in _DELIVERY_FIELDS
+        if key in row and not (key == 'raw_output' and row.get('raw_output') == row.get('output'))
+    }
+    payload['agent_id'] = owners.get(row['session_id'])
+    return payload
 
 
 def sequence(identifier):

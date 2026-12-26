@@ -20,21 +20,20 @@ def supervise_active(conductor, task_id):
 
 
 def planning_context(store, session, now, interval_s):
-    with store.transaction() as transaction:
-        if session.repair_of_session_id:
-            state = transaction._repo.load(FORMATS, session.logical_delivery_id)[0]
-            # Old repairs have no proof of observing any runtime supervision.
-            return state.get('planning_supervision', {
-                'pending_requests': [], 'reports': [], 'overdue_request_ids': []})
-        snapshot = context_snapshot(transaction, session.task_id, now, interval_s)
-        seen = observed_inputs(transaction, session.task_id)
-        # Keep the complete brief; these identities focus attention without treating a
-        # progress label as proof of no impact or discarding a late report.
-        return {**snapshot,
-            'new_report_ids': [row['report_id'] for row in snapshot['reports']
-                               if ('supervision_report', row['report_id']) not in seen],
-            'new_overdue_request_ids': [identifier for identifier in snapshot['overdue_request_ids']
-                                       if ('supervision_overdue', identifier) not in seen]}
+    if session.repair_of_session_id:
+        state = store._repo.load(FORMATS, session.logical_delivery_id)[0]
+        # Old repairs have no proof of observing any runtime supervision.
+        return state.get('planning_supervision', {
+            'pending_requests': [], 'reports': [], 'overdue_request_ids': []})
+    snapshot = context_snapshot(store, session.task_id, now, interval_s)
+    seen = observed_inputs(store, session.task_id)
+    # Keep the complete brief; these identities focus attention without treating a
+    # progress label as proof of no impact or discarding a late report.
+    return {**snapshot,
+        'new_report_ids': [row['report_id'] for row in snapshot['reports']
+                           if ('supervision_report', row['report_id']) not in seen],
+        'new_overdue_request_ids': [identifier for identifier in snapshot['overdue_request_ids']
+                                   if ('supervision_overdue', identifier) not in seen]}
 
 
 def snapshot_inputs(snapshot):

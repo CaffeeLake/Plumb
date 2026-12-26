@@ -274,13 +274,19 @@ def _work_reason(store, work, delivery):
         'incomplete_upstream_work_order_ids': incomplete_upstream,
     }
     if code == 'dependency' and not incomplete_upstream:
+        task_rec = store.load_task(work.task_id).record
+        cond = (
+            f'宿主环境或材料准入门满足后自动放行调度（当前门禁：{reason}）。'
+            if task_rec.status == 'running'
+            else f'当前任务处于 {task_rec.status} 状态，调度已暂停；执行 /continue 恢复任务并在准入门（{reason}）满足后继续调度。'
+        )
         return _blocker(
             work.work_order_id,
             'environment_gate',
             'environment_readiness',
             reason,
             'host_coordinator',
-            f'宿主环境或材料准入门满足后自动放行调度（当前门禁：{reason}）。',
+            cond,
             refs=refs,
         )
     category, owner, condition = _work_condition(work, code)
@@ -297,6 +303,8 @@ def _work_condition(work, code):
         return ('upstream_responsibility', 'upstream_work_owner', '等待所绑定的上游或精确独审责任结算。')
     if code in ('lab_cleanup', 'cleanup_pending'):
         return ('execution_cleanup', 'host_coordinator', '按执行归属核对清理回执，确认后重新核对准入。')
+    if code in ('storage_retry', 'provider_retry', 'startup_retry'):
+        return ('runtime_transient', 'host_coordinator', '宿主在退避或服务商恢复后按原合同自动或经 /continue 重试。')
     if code == 'paused':
         return ('operator_control', 'operator', '用户明确请求继续后，按原合同重新核对准入。')
     return ('research_unresolved', work.expert_id, '由当前研究责任方说明原标准的未决条件与下一步；未执行不算阴性。')
@@ -309,20 +317,41 @@ def _control(store, task_id, continuation, *, publication=None):
     result = []
     problem = blocked_problem(store, task_id)
     if problem and task.status != 'completed':
-        if problem.get('failure_kind') == 'empty_model_output':
+        p_reason = str(problem.get('reason') or '')
+        p_low = p_reason.lower()
+        is_repo_busy = (
+            problem.get('failure_kind') == 'repository_busy'
+            or (
+                problem.get('failure_kind') in ('execution_failed', '', None)
+                and (
+                    'repository write lock' in p_low
+                    or 'repository commit remained busy' in p_low
+                    or 'repository is busy' in p_low
+                    or 'database is locked' in p_low
+                )
+            )
+        )
+        if is_repo_busy:
+            result.append(_blocker(
+                '', 'repository_busy', 'storage_transient',
+                '本地状态数据库写入瞬时繁忙超时（非目标或协议错误）：' + p_reason, 'operator',
+                '已提交的研究记录完好保留；执行 /continue（或确认恢复卡片）将在核对清理与准入门后从当前断点继续剩余工单。',
+                refs={'planning_problem': problem},
+            ))
+        elif problem.get('failure_kind') == 'empty_model_output':
             result.append(_blocker('', 'empty_model_output', 'executor_runtime',
-                'Lead 模型空响应（正常结束但无有效结构化输出）：' + problem['reason'], 'host_coordinator',
+                'Lead 模型空响应（正常结束但无有效结构化输出）：' + p_reason, 'operator',
                 '模型正常结束轮次但未返回有效结构化输出，自动换新线程重试已耗尽；确认模型服务商状态后可执行 /continue 重试。',
                 refs={'planning_problem': problem}))
         elif problem.get('failure_kind') == 'malformed_model_output':
             result.append(_blocker('', 'malformed_model_output', 'executor_runtime',
-                'Lead 模型输出 JSON 损坏且格式修复无法证明语义完整保留：' + problem['reason'], 'host_coordinator',
+                'Lead 模型输出 JSON 损坏且格式修复无法证明语义完整保留：' + p_reason, 'operator',
                 '上游模型返回了无法无损修复的损坏 JSON，自动换新线程重试已耗尽；确认模型服务商/网关稳定后可执行 /continue 重试。',
                 refs={'planning_problem': problem}))
         else:
             result.append(_blocker('', problem['failure_kind'], 'control_protocol',
-                'Lead 规划阻塞：' + problem['reason'], 'host_coordinator',
-                'Lead 规划阻塞：' + problem['reason'] + '；宿主修复协议后按原准入重新评估。',
+                'Lead 规划阻塞：' + p_reason, 'host_coordinator',
+                'Lead 规划阻塞：' + p_reason + '；宿主修复协议后按原准入重新评估。',
                 refs={'planning_problem': problem}))
     if task.status in ('paused', 'pausing', 'cancelled', 'cancelling'):
         from plumb.kernel.pause import pause_details
@@ -333,6 +362,10 @@ def _control(store, task_id, continuation, *, publication=None):
             result.append(_blocker('', 'task_' + task.status, 'execution_cleanup',
                 pdetail.get('reason') or ('任务控制状态：' + task.status),
                 'host_coordinator', continuation['reason']))
+        elif psource in ('repository_busy_exhausted', 'provider_quota_exhausted'):
+            result.append(_blocker('', 'task_' + task.status, 'operator_control',
+                pdetail.get('reason') or ('任务控制状态：' + task.status),
+                'operator', continuation['reason']))
         else:
             result.append(_blocker('', 'task_' + task.status, 'operator_control',
                 '任务控制状态：' + task.status, 'operator', continuation['reason']))

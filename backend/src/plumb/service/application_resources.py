@@ -21,7 +21,7 @@ class ApplicationResources:
 
     def active(self, task_id):
         return [(key, row, rev) for key, row, rev in self.rows(task_id)
-                if not row['cleanup_confirmed']]
+                if row.get('cleanup_confirmed') is not True]
 
     def create(self, task_id, session_id, service, network, deadline, cancelled, lock_fd):
         resource_id, nonce = self.ids.mint('app'), uuid.uuid4().hex

@@ -234,6 +234,8 @@ class DialogueController:
         if not view:
             return
         turn = view.get('active_turn_id')
+        if not self.working and not turn:
+            return
         if turn in self.cancelled_turns:
             return
         if self.chat.exiting and turn and view.get('active_turn_owner_id') != self.owner_id:

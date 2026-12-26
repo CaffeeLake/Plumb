@@ -18,6 +18,7 @@ from plumb.persistence.provider_cooldown import (
 )
 from plumb.persistence.repository import sqlite_health_status
 from plumb.persistence.repository_schema import assert_writable_schema_supported
+from plumb.persistence.write_gate import gate_diagnostics
 from plumb.service.operations_restore import restored_dialogue_row
 
 
@@ -51,6 +52,7 @@ def doctor(service):
         limitations.append(sqlite_status['wal_reset_advisory'])
     return {'database': str(store._repo.path), 'schema_version': schema, 'integrity': integrity,
             'sqlite': sqlite_status,
+            'write_gate': gate_diagnostics(store._repo.path),
             'inflight': inflight, 'capacity': {'used': len(inflight), 'limit': max_limit}, 'tools': tools,
             'static_tools': static, 'storage': storage, 'codex_home': codex_home,
             'provider_quota_circuits': quota_circuits,
@@ -205,7 +207,7 @@ def _copy_tree(source, destination):
         if path.is_dir():
             (destination / relative).mkdir(exist_ok=True)
         elif not path.name.startswith('.'):
-            shutil.copyfile(path, destination / relative)
+            shutil.copy2(path, destination / relative)
 
 
 def _freeze_restored(database):

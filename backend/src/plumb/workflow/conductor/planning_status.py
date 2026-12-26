@@ -8,6 +8,25 @@ from plumb.workflow.conductor.planning_inputs import input_snapshot, observed_in
 COLLECTION = 'planning_status'
 
 
+def _is_repo_busy_reason(reason: str) -> bool:
+    low = str(reason or '').lower()
+    return (
+        'repository write lock' in low
+        or 'repository commit remained busy' in low
+        or 'repository is busy' in low
+        or 'database is locked' in low
+    )
+
+
+def _normalize_problem_kind(row: dict) -> dict:
+    if (
+        row.get('failure_kind') in ('execution_failed', '', None)
+        and _is_repo_busy_reason(row.get('reason', ''))
+    ):
+        return {**row, 'failure_kind': 'repository_busy'}
+    return row
+
+
 def record_problem(store, ids, task_id, session_id, reason, now, *, kind='planning_rejected'):
     if store.load_task(task_id).record.status != statuses.RUNNING:
         return
@@ -42,6 +61,8 @@ def remember_outcome(store, ids, task_id, outcome, now, *, review_only=False):
             kind = 'empty_model_output'
         elif getattr(outcome, 'malformed_model_output', False):
             kind = 'malformed_model_output'
+        elif outcome.execution_failed and _is_repo_busy_reason(getattr(outcome, 'reason', '')):
+            kind = 'repository_busy'
         else:
             kind = 'execution_failed' if outcome.execution_failed else 'planning_rejected'
             if outcome.execution_failed and protocol_failure(store, task_id):
@@ -95,7 +116,9 @@ def _supersede(store, collection, key):
 
 def blocked_problem(store, task_id):
     loaded = store._repo.load(COLLECTION, task_id)
-    return loaded[0] if loaded and loaded[0]['state'] == 'blocked' else None
+    if not loaded or loaded[0]['state'] != 'blocked':
+        return None
+    return _normalize_problem_kind(loaded[0])
 
 
 def retry_requested(store, task_id):
@@ -171,4 +194,4 @@ def historical_planning_faults(store, task_id) -> list[dict]:
                 'resolved_at': body.get('resolved_at'),
                 'resolution': body.get('resolution', ''),
             })
-    return resolved
+    return [_normalize_problem_kind(r) for r in resolved]

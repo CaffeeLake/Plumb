@@ -296,7 +296,7 @@ def _session_cleanup_unconfirmed(evidence, task_id: str, session_id: str, recove
         runtime = SessionRuntime(evidence, task_id, session_id)
         has_receipt = any(
             runtime.read(phase) is not None
-            for phase in ('registered', 'spawned', 'finished', 'result', 'native-goal', 'not_started')
+            for phase in ('registered', 'spawned', 'finished', 'result', 'settlement_busy', 'native-goal', 'not_started')
         )
         if not has_receipt:
             return False
@@ -312,7 +312,8 @@ def _has_live_workspace_activity(store) -> bool:
     for _, body, _ in store._repo.list_collection('dialogue_runtimes'):
         status = body.get('status')
         if status != 'restored' and (
-            status in ('running', 'cleanup_pending') or body.get('cleanup_confirmed') is False
+            status in ('running', 'cleanup_pending')
+            or ('cleanup_confirmed' in body and body.get('cleanup_confirmed') is not True)
         ):
             return True
     for _, body, _ in store._repo.list_collection('conversation_turns'):
@@ -376,7 +377,7 @@ def _agent_safety_block_reason(
         for goal_row in native_goals.values():
             if not isinstance(goal_row, dict):
                 continue
-            if goal_row.get('cleanup_confirmed') is False:
+            if 'cleanup_confirmed' in goal_row and goal_row.get('cleanup_confirmed') is not True:
                 return 'native_goal_cleanup_unconfirmed'
             if not ignore_native_goals and goal_row.get('action') in ('paused', 'running'):
                 return 'active_or_paused_native_goal'
@@ -432,7 +433,11 @@ def _collect_safety_indices(store, evidence, *, task_id: str | None = None) -> d
     unsettled_dialogue_agent_ids: set[str] = set()
     dialogue_locks_by_agent: dict[str, list[Path]] = {}
     evidence_root = getattr(evidence, 'root', None)
-    for _, body, _ in store._repo.list_collection('dialogue_runtimes'):
+    dialogue_rows = (
+        store._repo.list_collection('dialogue_runtimes', task_id=task_id)
+        if task_id is not None else store._repo.list_collection('dialogue_runtimes')
+    )
+    for _, body, _ in dialogue_rows:
         if task_id is not None and body.get('task_id') != task_id:
             continue
         aid = body.get('agent_id')
@@ -440,7 +445,8 @@ def _collect_safety_indices(store, evidence, *, task_id: str | None = None) -> d
             continue
         status = body.get('status')
         if status != 'restored' and (
-            status in ('running', 'cleanup_pending') or body.get('cleanup_confirmed') is False
+            status in ('running', 'cleanup_pending')
+            or ('cleanup_confirmed' in body and body.get('cleanup_confirmed') is not True)
         ):
             unsettled_dialogue_agent_ids.add(aid)
         if evidence_root is not None and body.get('conversation_id') and body.get('turn_id'):
@@ -468,14 +474,23 @@ def _collect_safety_indices(store, evidence, *, task_id: str | None = None) -> d
         'events', task_id=task_id, kinds=('session_execution_failed',)
     )
     for _, row, _ in failure_events:
-        if row.get('cleanup_confirmed') is False and row.get('session_id'):
+        if 'cleanup_confirmed' in row and row.get('cleanup_confirmed') is not True and row.get('session_id'):
             failed_unconfirmed_session_ids.add(row['session_id'])
+    recovery_confirmed_session_ids.difference_update(failed_unconfirmed_session_ids)
     failure_rows = store._repo.list_collection(
         'runtime_failures', task_id=task_id, cleanup_confirmed=False
     )
     for _, row, _ in failure_rows:
-        if row.get('cleanup_confirmed') is False and row.get('session_id'):
-            failed_unconfirmed_session_ids.add(row['session_id'])
+        sid = row.get('session_id')
+        if not sid:
+            continue
+        if row.get('recovery_cleanup_confirmed') is True:
+            recovery_confirmed_session_ids.add(sid)
+        elif row.get('cleanup_confirmed') is not True:
+            # A resolved work order can still include an older attempt whose
+            # execution resources have no independent cleanup confirmation.
+            recovery_confirmed_session_ids.discard(sid)
+            failed_unconfirmed_session_ids.add(sid)
 
     return {
         'sessions_by_agent': sessions_by_agent,
@@ -521,7 +536,7 @@ def prune_settled_work_order_runtime(store, evidence, task_id: str, work_order_i
             session_stored = store.load_session(session_id)
             if session_stored is not None:
                 target_agent_id = session_stored.record.agent_id
-        for _, agent, _ in store._repo.list_collection('agents'):
+        for _, agent, _ in store._repo.list_collection('agents', task_id=task_id):
             if agent.get('task_id') != task_id:
                 continue
             lane = agent.get('lane') or ''
@@ -584,7 +599,7 @@ def prune_task_runtimes_on_settle(store, evidence, task_id: str) -> dict:
         resolved_agents_root = agents_root.resolve()
         pruned_agents = 0
         reclaimed_bytes = 0
-        for _, agent, _ in store._repo.list_collection('agents'):
+        for _, agent, _ in store._repo.list_collection('agents', task_id=task_id):
             if agent.get('task_id') != task_id:
                 continue
             aid = agent['agent_id']
@@ -643,7 +658,7 @@ def maybe_reset_rotated_lead_runtime(
             allowed_sid = getattr(session, 'session_id', None)
             target_agent_id = getattr(session, 'agent_id', None)
         indices = _collect_safety_indices(store, evidence, task_id=task_id)
-        for _, agent, _ in store._repo.list_collection('agents'):
+        for _, agent, _ in store._repo.list_collection('agents', task_id=task_id):
             if agent.get('task_id') != task_id or agent.get('lane') != 'conductor':
                 continue
             if target_agent_id is not None and agent.get('agent_id') != target_agent_id:

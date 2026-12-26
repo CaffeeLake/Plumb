@@ -2,6 +2,7 @@
 
 
 from plumb.cli.i18n import tr
+from plumb.contracts.card_copy import translate_system_text
 
 
 def planning_text(state):
@@ -19,6 +20,9 @@ def planning_text(state):
         prefix = tr('模型空响应受阻', 'Blocked on empty model output')
     elif kind == 'malformed_model_output':
         prefix = tr('模型格式损坏受阻', 'Blocked on malformed model output')
+    elif kind == 'repository_busy':
+        prefix = tr('本地状态库写锁繁忙受阻', 'Blocked on local state DB write busy')
     else:
         prefix = tr('规划受阻', 'Planning blocked')
-    return prefix + continuation + tr('。原因：', '. Reason: ') + planning['reason']
+    reason = translate_system_text(planning.get('reason', ''))
+    return prefix + continuation + tr('。原因：', '. Reason: ') + reason

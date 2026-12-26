@@ -649,7 +649,9 @@ class ChatUI:
                 if on_error is not None:
                     on_error(error)
                 else:
-                    self.controller.notice(str(error))
+                    from plumb.contracts.card_copy import translate_system_text
+
+                    self.controller.notice(translate_system_text(str(error)))
             finally:
                 if on_finally is not None:
                     on_finally()
@@ -672,7 +674,9 @@ class ChatUI:
                 if on_error is not None:
                     on_error(error)
                 else:
-                    self.controller.notice(str(error))
+                    from plumb.contracts.card_copy import translate_system_text
+
+                    self.controller.notice(translate_system_text(str(error)))
             finally:
                 if exclusive:
                     self._ui_action_busy = False
@@ -705,7 +709,7 @@ class ChatUI:
         card = self.core.deck.current_card
         action = next((a for a in (card.actions if card else ()) if a.key == action_key), None)
         aid = action.action_id if action else ''
-        if aid in ('authorize_edit', 'authorize_cancel', 'external_input_fill', ''):
+        if aid in ('authorize_edit', 'authorize_cancel', 'external_input_fill', 'dismiss_task_recovery', ''):
             try:
                 outcome = self.core.execute_card_action(action_key)
                 if outcome in ('editing_auth', 'filling_external_input'):
@@ -713,7 +717,9 @@ class ChatUI:
                 else:
                     self.app.layout.focus(self.input)
             except Exception as error:
-                self.controller.notice(str(error))
+                from plumb.contracts.card_copy import translate_system_text
+
+                self.controller.notice(translate_system_text(str(error)))
                 self.app.layout.focus(self.input)
             self._post_ui_mutation()
             return
@@ -744,8 +750,11 @@ class ChatUI:
             try:
                 await asyncio.to_thread(self.core.inspector.preload_in_background, req)
             except Exception as error:
+                from plumb.contracts.card_copy import translate_system_text
+
+                clean_err = translate_system_text(str(error))
                 self.core.inspector.status_message = tr(
-                    f'后台加载失败：{error}', f'Background load failed: {error}',
+                    f'后台加载失败：{clean_err}', f'Background load failed: {clean_err}',
                 )
             finally:
                 if self._inspector_preload_inflight == req:
@@ -834,8 +843,10 @@ class ChatUI:
                     for m in self.controller.queued_messages()
                 ):
                     self.composer.edit_id = edit_id
+            from plumb.contracts.card_copy import translate_system_text
+
             prefix = tr('消息已保存，但后续动作未完成：', 'Message saved, but follow-up action failed: ') if saved else ''
-            self.controller.notice(prefix + str(error))
+            self.controller.notice(prefix + translate_system_text(str(error)))
 
         label = (
             tr('正在打开历史会话', 'Opening conversation')
@@ -925,6 +936,7 @@ class ChatUI:
             task_id=self.controller.task_id,
             dialogue_cursors=self.controller.dialogue.cursors,
             research_cursors=self.controller.cursors,
+            card_expiry_at=getattr(self.controller, '_cards_expiry_at', None),
         )
 
     async def _event_stream_loop(self) -> None:
@@ -949,7 +961,12 @@ class ChatUI:
                             break
                         if self.controller.conversation is None or self.controller.conversation['conversation_id'] != conv_id:
                             break
-                        await asyncio.to_thread(self.controller.apply_delta_batch, batch)
+                        if supports_kwarg(self.controller.apply_delta_batch, 'coalesce_task_poll'):
+                            await asyncio.to_thread(
+                                self.controller.apply_delta_batch, batch, coalesce_task_poll=True,
+                            )
+                        else:
+                            await asyncio.to_thread(self.controller.apply_delta_batch, batch)
                         self._render_dirty.set()
                 except Exception:
                     await asyncio.to_thread(self.controller.poll)
@@ -963,7 +980,7 @@ class ChatUI:
                 self._render_dirty.set()
                 await asyncio.sleep(0.25)
 
-    def _needs_lifecycle_poll(self) -> bool:
+    def _needs_full_lifecycle_poll(self) -> bool:
         ctrl = self.controller
         if self._detach_exit_inflight or getattr(ctrl, '_exit_cleanup_inflight', False):
             return False
@@ -984,13 +1001,48 @@ class ChatUI:
             return True
         return False
 
+    def _deferred_research_poll_due(self) -> bool:
+        ctrl = self.controller
+        if self._detach_exit_inflight or getattr(ctrl, '_exit_cleanup_inflight', False):
+            return False
+        if not getattr(ctrl, '_deferred_task_poll', False):
+            return False
+        interval = float(getattr(ctrl, 'RESEARCH_POLL_INTERVAL_S', 0.20) or 0.20)
+        return (time.monotonic() - float(getattr(ctrl, '_last_research_poll_at', 0.0) or 0.0)) >= interval
+
+    def _settlement_poll_due(self) -> bool:
+        ctrl = self.controller
+        if self._detach_exit_inflight or getattr(ctrl, '_exit_cleanup_inflight', False):
+            return False
+        need_fn = getattr(ctrl, 'needs_settlement_poll', None)
+        return bool(callable(need_fn) and need_fn())
+
+    def _needs_lifecycle_poll(self) -> bool:
+        return (
+            self._needs_full_lifecycle_poll()
+            or self._settlement_poll_due()
+            or self._deferred_research_poll_due()
+        )
+
     def _schedule_lifecycle_poll(self) -> None:
-        if self._lifecycle_poll_inflight or not self._needs_lifecycle_poll():
+        if self._lifecycle_poll_inflight:
+            return
+        need_full = self._needs_full_lifecycle_poll()
+        need_settle = not need_full and self._settlement_poll_due()
+        need_deferred = not need_full and not need_settle and self._deferred_research_poll_due()
+        if not need_full and not need_settle and not need_deferred:
             return
         self._lifecycle_poll_inflight = True
         if self.controller.exiting:
             self._last_exit_poll_at = time.monotonic()
-        poll_fn = getattr(self.controller, 'try_poll', self.controller.poll)
+        settle_fn = getattr(self.controller, 'reconcile_pending_settlements', None)
+        flush_fn = getattr(self.controller, 'flush_deferred_research_poll', None)
+        if need_settle and callable(settle_fn):
+            poll_fn = settle_fn
+        elif need_deferred and callable(flush_fn):
+            poll_fn = flush_fn
+        else:
+            poll_fn = getattr(self.controller, 'try_poll', self.controller.poll)
 
         async def _poll_bg():
             try:
@@ -1016,10 +1068,20 @@ class ChatUI:
     def _schedule_cards_refresh_if_stale(self) -> None:
         stale_fn = getattr(self.controller, 'pending_cards_stale', None)
         refresh_fn = getattr(self.controller, 'refresh_pending_cards', None)
-        if self._cards_refresh_inflight or not callable(stale_fn) or not callable(refresh_fn) or not stale_fn():
+        delay_fn = getattr(self.controller, 'pending_cards_retry_delay_s', None)
+        if self._cards_refresh_inflight or not callable(stale_fn) or not callable(refresh_fn):
             return
-        self._cards_refresh_inflight = True
         loop = asyncio.get_running_loop()
+        if not stale_fn():
+            if self._cards_retry_handle is None and callable(delay_fn):
+                retry_delay = delay_fn()
+                if retry_delay is not None:
+                    self._cards_retry_handle = loop.call_later(max(0.05, float(retry_delay)), self._wake_cards_retry)
+            return
+        if self._cards_retry_handle is not None:
+            self._cards_retry_handle.cancel()
+            self._cards_retry_handle = None
+        self._cards_refresh_inflight = True
 
         async def _cards_bg():
             try:
@@ -1034,8 +1096,12 @@ class ChatUI:
                 pass
             finally:
                 self._cards_refresh_inflight = False
-                if not self._stop_event.is_set() and stale_fn() and self._cards_retry_handle is None:
-                    self._cards_retry_handle = loop.call_later(0.05, self._wake_cards_retry)
+                if not self._stop_event.is_set() and self._cards_retry_handle is None:
+                    retry_delay = delay_fn() if callable(delay_fn) else (0.05 if stale_fn() else None)
+                    if retry_delay is not None:
+                        self._cards_retry_handle = loop.call_later(
+                            max(0.05, float(retry_delay)), self._wake_cards_retry,
+                        )
 
         self._create_bg_task(_cards_bg())
 
@@ -1051,7 +1117,11 @@ class ChatUI:
         if status in ('running', 'pausing', 'cancelling'):
             return True
         stale_fn = getattr(ctrl, 'pending_cards_stale', None)
-        if callable(stale_fn) and stale_fn():
+        if callable(stale_fn) and not getattr(ctrl, '_pending_cards_retry_needed', False) and stale_fn():
+            return True
+        if getattr(ctrl, '_deferred_task_poll', False):
+            return True
+        if getattr(ctrl, '_settlement_reconcile_needed', False) or getattr(ctrl, '_pending_run_finish', None) is not None:
             return True
         return self._needs_lifecycle_poll()
 
@@ -1153,15 +1223,60 @@ class ChatUI:
                 carry_live_draft=bool(self._ui_action_busy and self._action_started_clean_composer),
             )
 
+    def _next_scheduled_wake_s(self) -> float | None:
+        wait_s: float | None = self.core.SPINNER_TICK_S if self._needs_spinner_tick() else None
+        ctrl = self.controller
+        exp = getattr(ctrl, '_cards_expiry_at', None)
+        clk = getattr(ctrl, '_cards_clock_fn', None)
+        if (
+            exp is not None
+            and not self._cards_refresh_inflight
+            and not getattr(ctrl, '_pending_cards_retry_needed', False)
+            and callable(clk)
+        ):
+            try:
+                cap_s = 15.0 if clk is time.time else 0.35
+                rem = min(max(0.02, float(exp) - float(clk())), cap_s)
+                wait_s = rem if wait_s is None else min(wait_s, rem)
+            except Exception:
+                pass
+        if self.core.inspector.open:
+            now_m = time.monotonic()
+            insp = self.core.inspector
+            for retry_ts in (
+                getattr(insp, '_async_report_err_retry_at', 0.0),
+                getattr(insp, '_async_trace_err_retry_at', 0.0),
+                getattr(ctrl, '_hydrate_retry_after', 0.0),
+                getattr(ctrl, '_history_retry_after', 0.0),
+            ):
+                if isinstance(retry_ts, (int, float)) and float(retry_ts) > now_m:
+                    rem_insp = max(0.05, float(retry_ts) - now_m)
+                    wait_s = rem_insp if wait_s is None else min(wait_s, rem_insp)
+        if (
+            ctrl.conversation
+            and ctrl.conversation.get('pending_reply')
+            and not ctrl.dialogue.working
+            and not ctrl.dialogue.reply_paused
+            and not ctrl.dialogue.retry_required
+            and not self._lifecycle_poll_inflight
+            and not self._detach_exit_inflight
+            and not getattr(ctrl, '_exit_cleanup_inflight', False)
+        ):
+            rem_dlg = max(0.02, float(ctrl.dialogue.next_attempt) - time.monotonic())
+            wait_s = rem_dlg if wait_s is None else min(wait_s, rem_dlg)
+        return wait_s
+
     async def _frame_coalesce_loop(self) -> None:
         """16ms (60fps) frame coalescer driving synchronized commits, off-loop Pygments prewarm & spinner."""
         while not self._stop_event.is_set():
             try:
-                if self._needs_spinner_tick():
+                wake_timeout = self._next_scheduled_wake_s()
+                woken_dirty = True
+                if wake_timeout is not None:
                     try:
-                        await asyncio.wait_for(self._render_dirty.wait(), timeout=self.core.SPINNER_TICK_S)
+                        await asyncio.wait_for(self._render_dirty.wait(), timeout=wake_timeout)
                     except TimeoutError:
-                        pass
+                        woken_dirty = self._render_dirty.is_set()
                 else:
                     await self._render_dirty.wait()
                 self._render_dirty.clear()
@@ -1169,17 +1284,26 @@ class ChatUI:
                 self._schedule_lifecycle_poll()
                 self._schedule_cards_refresh_if_stale()
                 self._tick_onboard_probe_status()
-                size = self.app.output.get_size()
-                self.core.view_model(width=size.columns)
-                self.core.sync_view_requests()
-                frame_token = self._reconcile_scrollback_context()
-                if self.core.inspector.open and not self._alt_screen_active:
-                    self._open_inspector(section=self.core.inspector.section)
-                elif not self.core.inspector.open and self._alt_screen_active:
-                    self._close_inspector()
-                await self._step_scrollback_frame(size, frame_token)
-                self._reconcile_frame_focus_and_composer()
-                self.app.invalidate()
+                stale_fn = getattr(self.controller, 'pending_cards_stale', None)
+                should_render = (
+                    woken_dirty
+                    or self._render_dirty.is_set()
+                    or self._needs_spinner_tick()
+                    or self.core.inspector.open
+                    or (callable(stale_fn) and stale_fn())
+                )
+                if should_render:
+                    size = self.app.output.get_size()
+                    self.core.view_model(width=size.columns)
+                    self.core.sync_view_requests()
+                    frame_token = self._reconcile_scrollback_context()
+                    if self.core.inspector.open and not self._alt_screen_active:
+                        self._open_inspector(section=self.core.inspector.section)
+                    elif not self.core.inspector.open and self._alt_screen_active:
+                        self._close_inspector()
+                    await self._step_scrollback_frame(size, frame_token)
+                    self._reconcile_frame_focus_and_composer()
+                    self.app.invalidate()
             except asyncio.CancelledError:
                 raise
             except Exception as error:

@@ -13,6 +13,7 @@ a sha256 to validate our own data; an id is an opaque content reference, not a c
 import os
 import re
 import time
+import weakref
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -26,8 +27,24 @@ _SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,100}')
 class EvidenceStore:
     def __init__(self, root: Path, *, create: bool = True):
         self.root = Path(root).resolve()
+        self._repo_ref = None
         if create:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def bind_repository(self, repo) -> None:
+        """Attach a weak reference to the owning Repository for read-only causal receipt snapshots."""
+        if repo is None:
+            self._repo_ref = None
+            return
+        root_repo = getattr(repo, '_parent_repo', None) or repo
+        try:
+            self._repo_ref = weakref.ref(root_repo)
+        except TypeError:
+            self._repo_ref = lambda r=root_repo: r
+
+    def bound_repository(self):
+        ref = getattr(self, '_repo_ref', None)
+        return ref() if callable(ref) else None
 
     def _path(self, task_id: str, evidence_id: str) -> Path:
         # Validate at the boundary (ids may originate from outside); build the path only

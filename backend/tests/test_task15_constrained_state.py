@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -268,9 +269,19 @@ class ConstrainedStateTest(unittest.TestCase):
         self._work('work', status='completed')
         self.store.create_session(Session('session', 'work', 'task', 'expert', status='finished'))
         SessionRuntime(self.evidence, 'task', 'session').append({'phase': 'finished', 'cleanup_confirmed': False})
-        self.store.append_event(self.ids.mint('evt'), {'kind': 'recovery', 'task_id': 'task',
+        event = {
+            'kind': 'recovery', 'task_id': 'task', 'cleanup_confirmed': True,
             'evidence_id': 'recovery-receipt', 'resumed': False,
-            'attempts': [{'session_id': 'session', 'cleanup_confirmed': True}]})
+            'attempts': [{'session_id': 'session', 'cleanup_confirmed': True}],
+        }
+        self.store.append_event(self.ids.mint('evt'), event)
+        self.assertFalse(recorded_cleanup(self.store, self.evidence, 'task')['cleanup_confirmed'])
+        self.evidence.put('task', 'recovery-receipt', json.dumps(event).encode(), kind='recovery')
+        directory = self.evidence.root / 'task'
+        os.utime(directory / 'session-process-finished.blob', (200, 200))
+        os.utime(directory / 'recovery-receipt.blob', (100, 100))
+        self.assertFalse(recorded_cleanup(self.store, self.evidence, 'task')['cleanup_confirmed'])
+        os.utime(directory / 'recovery-receipt.blob', (300, 300))
         cleanup = recorded_cleanup(self.store, self.evidence, 'task')
         self.assertTrue(cleanup['layers']['local_sessions']['cleanup_confirmed'])
         self.assertIsNone(cleanup['layers']['application_resources']['cleanup_confirmed'])
