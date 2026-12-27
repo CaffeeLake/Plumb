@@ -372,8 +372,14 @@ class ChatUI:
         )
 
     def _focus_drawer_pane(self) -> None:
-        pane = self.core.inspector.focus_pane
-        if pane == 'nav' and not self.core.inspector.zoom_copy_safe:
+        inspector = self.core.inspector
+        if not inspector.open:
+            return
+        if inspector.searching:
+            self.app.layout.focus(self.search_input)
+            return
+        pane = inspector.focus_pane
+        if pane == 'nav' and not inspector.zoom_copy_safe:
             self.app.layout.focus(self.drawer_nav_window)
         elif pane in ('detail', 'nav'):
             self.core.inspector.focus_pane = 'detail'

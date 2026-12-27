@@ -424,10 +424,8 @@ def _bind_inspector_drawer(kb, ui, filters: ModalFocusFilters) -> None:
             ui.app.invalidate()
             ui._spawn_bg_action(
                 tr('正在读取产物内容', 'Loading artifact content'),
-                insp.open_artifact,
-                arts[0],
+                insp.prepare_artifact_read(arts[0]),
                 exclusive=False,
-                on_finally=lambda: ui._focus_drawer_pane(),
             )
             return
         insp.activate_current()
@@ -491,7 +489,7 @@ def _bind_inspector_drawer(kb, ui, filters: ModalFocusFilters) -> None:
 
         ui._spawn_bg_action(
             tr('正在写入剪贴板', 'Copying to clipboard'),
-            lambda: ui.core.inspector.copy_selected(write_osc52=osc_queue.append),
+            ui.core.inspector.prepare_transfer(write_osc52=osc_queue.append),
             exclusive=False,
             on_finally=_flush_osc,
         )
@@ -502,7 +500,7 @@ def _bind_inspector_drawer(kb, ui, filters: ModalFocusFilters) -> None:
         ui.app.invalidate()
         ui._spawn_bg_action(
             tr('正在导出文件', 'Exporting file'),
-            ui.core.inspector.export_selected,
+            ui.core.inspector.prepare_transfer(export=True),
             exclusive=False,
         )
 

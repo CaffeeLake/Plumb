@@ -203,10 +203,13 @@ class StaticReworkAcceptanceIntegrationTest(unittest.TestCase):
                 self.assertNotIn('detailed evidence row\n' * 40, prompt)
 
                 agents = (agents_root / expert / 'AGENTS.md').read_text(encoding='utf-8')
-                self.assertIn('## 返工与受限补交纪律', agents)
                 self.assertIn('Delivery JSON', agents)
-                self.assertIn('`{}`', agents)
                 self.assertIn('achieved', agents)
+                if expert == 'vuln_code_exec':
+                    self.assertIn('artifacts=[]', agents)
+                else:
+                    self.assertIn('## 返工与受限补交纪律', agents)
+                    self.assertIn('`{}`', agents)
 
         self.assertTrue(True)
 

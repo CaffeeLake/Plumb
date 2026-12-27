@@ -3,6 +3,7 @@
 import json
 import re
 
+from plumb.cli.expert_transfer import record_scope, tool_record
 from plumb.cli.i18n import tr
 from plumb.cli.terminal_render import (
     entry_title, public_excerpt, public_fragments, short_expert_title, tool_action, tool_failed, tool_name, tool_text,
@@ -196,13 +197,14 @@ class ScrollbackTranscript:
             summary += (
                 tr(f'原因：{public_excerpt(reason)}', f'Reason: {public_excerpt(reason)}')
                 if reason
-                else tr('具体回执保留在工具详情。', 'Full receipt preserved in tool details.')
+                else tr('原因待确认。', 'Reason unconfirmed.')
             )
         self.active = None
         return [
             tr('\n**工具回执**\n\n', '\n**Tool Receipt**\n\n')
             + display_text(summary)
-            + tr(' 完整回执保留在过程详情与原证据中。\n\n', ' Full receipt preserved in trace details & evidence.\n\n')
+            + '\n\n' + record_scope(tool_record(entry))
+            + tr('。在工具详情中查看已收到的内容。\n\n', '. See received content in tool details.\n\n')
         ]
 
     def _failure_group(self, signature, action, previous):
@@ -226,8 +228,8 @@ class ScrollbackTranscript:
                 tr('\n**工具回执**\n\n', '\n**Tool Receipt**\n\n')
                 + display_text(group['action'])
                 + tr(
-                    f'因同一原因累计失败 {group["count"]} 次；逐次回执保留在过程详情与原证据中。\n\n',
-                    f' failed {group["count"]} times for the same reason; individual receipts preserved in trace details & evidence.\n\n',
+                    f'因同一原因累计失败 {group["count"]} 次。可在工具详情中查看已收到的内容。\n\n',
+                    f' failed {group["count"]} times for the same reason. See received content in tool details.\n\n',
                 )
             )
         return blocks

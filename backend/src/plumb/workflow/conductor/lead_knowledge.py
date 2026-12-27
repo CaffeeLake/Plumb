@@ -110,6 +110,7 @@ def role_lines(report, roster, *, store=None, task_id=None):
             'completed_singleton_ports': view.get('completed_singleton_ports', {}),
             'completed_audits': view.get('completed_audits', {}),
             **({'inflight_static_wos': view['inflight_static_wos']} if view.get('inflight_static_wos') else {}),
+            **({'publication': view['publication']} if view.get('publication') else {}),
             'coverage_gaps': view.get('coverage_gaps', []),
             'ready_ports': view.get('ready_ports', {}),
             'vuln_ledger': view.get('vuln_ledger', {}),

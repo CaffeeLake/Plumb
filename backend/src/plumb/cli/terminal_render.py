@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field, replace
 import threading
 from plumb.cli.i18n import is_en, tr
+from plumb.cli.expert_transfer import record_scope, tool_record
 from plumb.cli.leader_inputs import leader_input_text
 from plumb.cli.streaming_text import body_fragments, fragments, object_start, without_fence
 from plumb.contracts.card_copy import translate_system_text
@@ -88,7 +89,7 @@ def expert_title(identifier):
             'conductor': 'Plumb', 'predeploy_planner': 'Setup Planner',
             'deployment_engineer': 'Lab Deployer', 'env_doctor': 'Env Doctor',
             'surface_mapper': 'Surface Mapper', 'extractor': 'Extractor',
-            'api_extractor': 'API Mapper', 'arch_analyst': 'Arch Analyst',
+            'api_extractor': 'API Mapper',
             'dynamic_prober': 'Live Prober', 'review_reanalyst': 'Independent Reviewer',
             'vuln_sqli': 'SQLi Analyst', 'auth_auditor': 'Auth Auditor',
             'cred_config_hunter': 'Cred & Config Analyst', 'sca_analyst': 'SCA Analyst',
@@ -1496,20 +1497,18 @@ def entry_title(entry):
 
 
 def tool_text(entry, expanded=False):
-    failed = tool_failed(entry)
-    state = (
-        tr('执行失败', 'Failed')
-        if failed
-        else (tr('执行中', 'Running') if entry.streaming else tr('工具已返回', 'Tool Returned'))
-    )
-    title = tool_action(entry)
+    scope = record_scope(tool_record(entry))
     if not expanded:
+        title = tool_action(entry)
+        state = tr('正在执行', 'Running') if entry.streaming else tr('工具记录', 'Tool record')
+        if tool_failed(entry):
+            state = tr('执行失败', 'Failed')
         return tr(
-            f'› {state} · {title}\n  在专家过程中选中此项，按 Enter 展开完整记录',
-            f'› {state} · {title}\n  Select in specialist timeline and press Enter for full record',
+            f'› {state} · {title}\n  {scope}。在专家过程中查看已收到的输出。',
+            f'› {state} · {title}\n  {scope}. See received output in the specialist timeline.',
         )
     result = '\n\n' + entry.text if entry.text else ''
     if entry.item is not None:
         result += '\n\n' + json.dumps(entry.item, ensure_ascii=False, indent=2)
     code = tr(f'\n\n退出码：{entry.exit_code}', f'\n\nExit code: {entry.exit_code}') if entry.exit_code is not None else ''
-    return entry.command + result + code
+    return scope + '\n' + entry.command + result + code

@@ -57,6 +57,7 @@ def command_candidates(document):
 
 def mention_candidates(document, experts_provider):
     from plumb.cli.expert_projection import _localized_member_name
+    from plumb.cli.research_members import member_search_names
     from plumb.cli.view_model import expert_status_label
 
     text = document.text_before_cursor
@@ -64,7 +65,8 @@ def mention_candidates(document, experts_provider):
     if at < 0 or (at > 0 and not text[at - 1].isspace()):
         return None, ()
     token = text[at + 1:]
-    if any(ch.isspace() for ch in token):
+    # Stored display names can contain spaces. A space after a completed ID ends the mention.
+    if token != token.strip() or any(ch.isspace() and ch != ' ' for ch in token):
         return None, ()
     needle = token.casefold()
     agents = list(experts_provider() or ())
@@ -72,19 +74,16 @@ def mention_candidates(document, experts_provider):
     for agent in agents:
         if agent.get('role') == 'lead':
             continue
-        display_label = _localized_member_name(agent, agents) or agent.get('label') or agent.get('expert_id') or ''
-        raw_label = agent.get('label') or ''
-        expert_id = agent.get('expert_id') or ''
-        aid = agent.get('agent_id') or ''
+        if needle and not any(needle in name for name in member_search_names(agent)):
+            continue
+        aid = agent['agent_id']
+        display_label = _localized_member_name(agent, agents)
         status_label = expert_status_label(str(agent.get('status') or ''))
-        if (
-            not needle
-            or needle in display_label.casefold()
-            or needle in raw_label.casefold()
-            or needle in expert_id.casefold()
-            or needle in aid.casefold()
-        ):
-            matches.append((f'@{aid}', f'{display_label} ({status_label})'))
+        match = (f'@{aid}', f'{display_label} ({status_label})')
+        if needle == aid.casefold():
+            matches.insert(0, match)
+        else:
+            matches.append(match)
     return -(len(token) + 1), tuple(matches)
 
 

@@ -675,13 +675,18 @@ class PrerequisiteStalenessAndOrchestrationFixesTest(unittest.TestCase):
 
         # Verify deployment_engineer KB updates and resource_hygiene body budget (<= 6144 bytes).
         kb_root = Path(__file__).resolve().parents[1] / 'src' / 'plumb' / 'modules' / 'knowledge' / 'content'
-        agents_text = (kb_root / 'experts' / 'deployment_engineer' / 'AGENTS.md').read_text(encoding='utf-8')
+        deploy_root = kb_root / 'experts' / 'deployment_engineer'
+        agents_text = (deploy_root / 'AGENTS.md').read_text(encoding='utf-8')
+        discipline_path = deploy_root / 'facts' / 'host_tool_discipline.md'
+        if discipline_path.is_file():
+            agents_text = agents_text + '\n' + discipline_path.read_text(encoding='utf-8')
         self.assertIn('无前导 `/`', agents_text)
         self.assertIn('tar -xOf', agents_text)
         hygiene_text = (
-            kb_root / 'experts' / 'deployment_engineer' / 'methodology' / 'resource_hygiene.md'
+            deploy_root / 'methodology' / 'resource_hygiene.md'
         ).read_text(encoding='utf-8')
-        self.assertIn('docker run --rm --entrypoint', hygiene_text)
+        self.assertIn('docker run --rm --entrypoint', agents_text + '\n' + hygiene_text)
+        self.assertIn('docker ps -a', hygiene_text)
         body_bytes = len(hygiene_text[hygiene_text.index('## 正文'):].encode('utf-8'))
         self.assertLessEqual(body_bytes, 6144)
 

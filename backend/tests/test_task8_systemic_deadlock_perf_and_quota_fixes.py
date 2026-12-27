@@ -2361,19 +2361,14 @@ class TestGroup5QuotaAutoVerify0dayPriorityBudgetsMeteringAndAudit(unittest.Test
         # Mix both point_to_covs (candidate) and refuted_to_covs (refuted) hits where
         # coverage_id hits a list and sub_item_id misses (tuple default) and vice-versa!
         ce_units = [
-            'ce01-os-command-string', 'ce02-structured-command-argv',
-            'ce03-external-program-delegate', 'ce04-native-code-eval',
-            'ce05-expression-language', 'ce06-template-engine',
-            'ce07-remote-code-loading', 'ce08-script-engine',
-            'ce09-action-descriptor', 'ce10-job-or-scheduler',
-            'ce11-plugin-loader', 'ce12-custom-dsl',
-            'ce13-stateful-log-parser', 'ce14-web-server-map-helper',
-            'ce15-configuration-dsl', 'ce16-recovery-script',
-            'ce17-recursive-shell', 'ce18-encoding-normalization',
+            'exec-process-boundary',
+            'exec-eval-boundary',
+            'exec-load-dispatch-boundary',
+            'exec-deferred-boundary',
         ]
         rows = []
         for u in ce_units:
-            if u == 'ce08-script-engine':
+            if u == 'exec-eval-boundary':
                 # coverage_id differs from sub_item_id -> hits list on cov_id and default () on sub_item!
                 rows.append({
                     'coverage_id': 'cov-ce08-hit',
@@ -2384,7 +2379,7 @@ class TestGroup5QuotaAutoVerify0dayPriorityBudgetsMeteringAndAudit(unittest.Test
                     'class_reason': 'GroovyShell.evaluate on untrusted scriptText',
                     'evidence_refs': ['obs-1'],
                 })
-            elif u == 'ce01-os-command-string':
+            elif u == 'exec-process-boundary':
                 # Refuted row hitting refuted_to_covs via cov_id (list) while sub_item misses (tuple)!
                 rows.append({
                     'coverage_id': 'cov-ce01-refuted',

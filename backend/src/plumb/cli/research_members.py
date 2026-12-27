@@ -117,21 +117,34 @@ def member_name(agent, agents=()):
     return f'{name}·{suffix}'
 
 
+def member_search_names(agent):
+    """Resolve old labels in either language only for a member already in this conversation."""
+    from plumb.cli.expert_projection import _en_base_name
+
+    agent_id = agent['agent_id']
+    expert_id = agent.get('expert_id')
+    labels = (agent.get('label'), _zh_base_name(agent), _en_base_name(agent))
+    # A copied name with its disambiguating suffix must survive a language change.
+    suffix = agent_id.removeprefix('agent-')
+    names = {agent_id, expert_id}
+    for label in labels:
+        if label:
+            names.update((label, f'{label}·{suffix}'))
+    return {name.strip().casefold() for name in names if name and name.strip()}
+
+
 def _base_name(agent):
+    if is_en():
+        from plumb.cli.expert_projection import _en_base_name
+
+        return _en_base_name(agent)
+    return _zh_base_name(agent)
+
+
+def _zh_base_name(agent):
     if agent.get('role') == 'lead':
         return 'Leader'
     expert_id = agent.get('expert_id')
-    if is_en():
-        from plumb.cli.expert_projection import _EN_EXPERT_NAMES
-
-        if expert_id in _EN_EXPERT_NAMES:
-            return _EN_EXPERT_NAMES[expert_id]
-        label = str(agent.get('label') or '').strip()
-        if label and all(ord(ch) < 0x4E00 or ord(ch) > 0x9FFF for ch in label):
-            return label
-        if expert_id:
-            return str(expert_id).replace('_', ' ').title()
-        return 'Specialist'
     if expert_id in _NAMES:
         return _NAMES[expert_id]
     roster = _roster_names()

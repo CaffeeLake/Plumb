@@ -19,6 +19,9 @@ from plumb.cli.delivery_display import extract_retracted_zero_days, extract_zero
 from plumb.cli.expert_projection import expert_rows
 from plumb.cli.i18n import is_en, tr
 from plumb.cli.markdown_ft import Fragment, FragmentLine, cell_width, clip_cells, pad_cells
+from plumb.cli.settlement_display import (
+    cleanup_state, current_member_snapshot, has_unsettled_receipts, summary_failed, summary_pending,
+)
 from plumb.cli.working import elapsed_text, frame_at
 
 # Plain human stage labels (no military/tactical jargon, no linear percentage illusion).
@@ -696,20 +699,23 @@ def build_research_view_model(
     task_id = getattr(controller, 'task_id', None) or state.get('task_id')
     status = display_status(state) if state else ''
     working = bool(getattr(controller, 'working', False))
-    active_any = working or any(agent.get('status') == 'running' for agent in agents)
+    current_members = current_member_snapshot(state, agents)
+    active_any = working or any(agent.get('status') == 'running' for agent in current_members)
 
     axes = state.get('progress_axes') if isinstance(state.get('progress_axes'), dict) else {}
     activity_axes = axes.get('activity') if isinstance(axes.get('activity'), dict) else {}
     work_axes = axes.get('work') if isinstance(axes.get('work'), dict) else {}
     goal_axes = axes.get('goal') if isinstance(axes.get('goal'), dict) else {}
     active_sessions = int(activity_axes.get('active_sessions', 0) or 0)
-    settlement_busy_agents = sum(1 for a in agents if isinstance(a, dict) and a.get('settlement_busy_pending'))
+    settlement_busy_agents = sum(
+        1 for a in current_members if isinstance(a, dict) and a.get('settlement_busy_pending')
+    )
     effective_active_sessions = max(0, active_sessions - settlement_busy_agents)
     settlement_pending = bool(
         getattr(controller, '_settlement_reconcile_needed', False)
         or getattr(controller, 'run_settlement_pending', False)
-        or getattr(controller, '_pending_run_finish', None) is not None
         or settlement_busy_agents > 0
+        or has_unsettled_receipts(state)
     )
     is_draining = bool(active_any or effective_active_sessions > 0 or (getattr(controller, 'exiting', False) and task_id))
 
@@ -781,7 +787,13 @@ def build_research_view_model(
     elif settlement_pending and not active_any and effective_active_sessions == 0:
         mode_kind, mode_label, mode_style = (
             'settlement_waiting',
-            tr('⏳ 收尾回执待落库 · 锁释放自动补齐', '⏳ Finalizing receipt · auto-reconciling on lock release'),
+            tr('⏳ 收尾回执待确认', '⏳ Final receipts pending'),
+            'class:frame.title.mode.paused',
+        )
+    elif summary_pending(controller) and not active_any and effective_active_sessions == 0:
+        mode_kind, mode_label, mode_style = (
+            'settlement_waiting',
+            tr('⏳ 运行摘要待保存', '⏳ Saving run summary'),
             'class:frame.title.mode.paused',
         )
     elif status == 'running' or active_any:
@@ -821,6 +833,12 @@ def build_research_view_model(
                 f'  ⏸ {pending_wos} pending / {waiting_wos} waiting work orders intact · run /continue (Ctrl+O for details)',
             )
         mode_kind, mode_label, mode_style = ('blocked', b_lbl, 'class:frame.title.mode.paused')
+    elif status == 'completed' and summary_failed(controller):
+        mode_kind, mode_label, mode_style = (
+            'done',
+            tr('⚠ 研究已结束 · 运行摘要保存失败', '⚠ Research ended · run summary was not saved'),
+            'class:frame.title.mode.paused',
+        )
     elif status == 'completed':
         mode_kind, mode_label, mode_style = (
             'done',
@@ -884,9 +902,9 @@ def build_research_view_model(
     # 6. Expert slots via 5-tier hysteresis scheduler (reuse precomputed rows when provided!)
     transcript = getattr(controller, 'transcript', None)
     effective_rows = (
-        rows
+        current_member_snapshot(state, rows)
         if rows is not None
-        else expert_rows(agents, state=state, include_progress=False, transcript=transcript)
+        else expert_rows(current_members, state=state, include_progress=False, transcript=transcript)
     )
     sched = scheduler or SwarmSlotScheduler()
     cleanup_raw = state.get('cleanup_pending')
@@ -996,18 +1014,13 @@ def _build_settlement_pills(state: dict, *, is_draining: bool = False) -> tuple[
 
     # 4. Environment Cleanup (strict receipt honesty)
     cl = settlement.get('cleanup') or {}
-    cl_status = cl.get('status', 'unknown')
+    cl_status = cleanup_state(state)
     untracked = str(cl.get('untracked_remote_applications', 'unknown')) == 'unknown'
     cleanup_raw = state.get('cleanup_pending')
     owned_cleanup = bool(
         isinstance(cleanup_raw, dict)
         and cleanup_raw.get('blocked', True)
         and not cleanup_raw.get('dependency_only')
-    )
-    dep_cleanup = bool(
-        isinstance(cleanup_raw, dict)
-        and cleanup_raw.get('blocked')
-        and cleanup_raw.get('dependency_only')
     )
     if cl_status == 'confirmed':
         if untracked:
@@ -1020,20 +1033,20 @@ def _build_settlement_pills(state: dict, *, is_draining: bool = False) -> tuple[
             pills.append(SettlementPill('cleanup', '⛨', tr('环境已清理', 'Lab cleaned'), 'class:work.done'))
     elif owned_cleanup and is_draining:
         pills.append(SettlementPill('cleanup', '🧹', tr('正在清理环境', 'Cleaning up lab'), 'class:state.danger'))
-    elif owned_cleanup or cl_status == 'unconfirmed':
+    elif cl_status == 'unconfirmed':
         pills.append(SettlementPill(
             'cleanup', '✕',
             tr('远端清理未确认', 'Cleanup unconfirmed'),
             'class:state.danger.pill',
         ))
-    elif dep_cleanup:
+    elif cl_status == 'dependency':
         pills.append(SettlementPill(
             'cleanup', '⚠',
             tr('等待同节点其他任务完成清理', 'Waiting on sibling task cleanup'),
             'class:state.warn',
         ))
     else:
-        pills.append(SettlementPill('cleanup', '?', tr('暂无清理记录', 'No cleanup ops'), 'class:text.muted'))
+        pills.append(SettlementPill('cleanup', '?', tr('清理状态未知', 'Cleanup status unknown'), 'class:text.muted'))
 
     return tuple(pills), untracked
 

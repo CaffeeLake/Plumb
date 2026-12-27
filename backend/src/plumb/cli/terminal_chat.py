@@ -36,7 +36,8 @@ from plumb.cli.onboarding_wizard import (
 )
 from plumb.cli.conversation_receipts import pending_authorization, project_dialogue_receipts
 from plumb.cli.leader_inputs import project_leader_inputs
-from plumb.cli.research_members import member_name, research_handoffs
+from plumb.cli.research_members import member_search_names, research_handoffs
+from plumb.cli.settlement_display import continued_task_notice, owns_summary, summary_pending, with_dispatch_errors
 from plumb.cli.terminal_render import (
     Transcript, conversation_reply, extract_zero_day_findings, report_text, status_text,
 )
@@ -83,6 +84,7 @@ class ChatController:
         self.worker, self.done, self.run_error = None, Event(), None
         self.run_dispatch_error: str | None = None
         self.summary_persist_error: str | None = None
+        self._summary_error_owner: tuple[str, str] | None = None
         self.run_settlement_pending = False
         self._oneshot_cli_mode = False
         self.publication_worker = None
@@ -1105,6 +1107,7 @@ class ChatController:
         self.run_error = None
         self.run_dispatch_error = None
         self.summary_persist_error = None
+        self._summary_error_owner = None
         self.run_settlement_pending = False
         self._settlement_reconcile_aborted_task_id = None
         self.interrupted = False
@@ -1249,7 +1252,9 @@ class ChatController:
             and receipt.get('status') != 'queued'
             and self._has_pending_settlement_artifacts(service, self.task_id)
         ):
-            self.notice(tr('调度回执仍待落库，稍后会自动重试。', 'Dispatch receipt still pending. Will retry shortly.'))
+            self.notice(with_dispatch_errors(self, tr(
+                '调度回执仍待落库，稍后会自动重试。', 'Dispatch receipt still pending. Will retry shortly.',
+            )))
             return False
         if self._settlement_reconcile_needed:
             self._finish_settlement_locked(receipt.get('error'))
@@ -1260,10 +1265,16 @@ class ChatController:
         if self._flush_pending_run_finish(service):
             self._messages(service)
         if self._pending_run_finish is not None and self.state.get('status') == 'running':
-            self.notice(tr(
+            if not summary_pending(self):
+                self.notice(tr(
+                    '其他任务的摘要仍待保存。保存后请再输入 /continue。',
+                    'A previous task summary is still being saved. Run /continue again once it is saved.',
+                ))
+                return False
+            self.notice(with_dispatch_errors(self, tr(
                 '上一轮摘要仍在重试保存。保存后请再输入 /continue。',
                 'Saving the previous summary is still pending. Run /continue again once it is saved.',
-            ))
+            )))
             return False
         return True
 
@@ -1865,10 +1876,20 @@ class ChatController:
         summary += ctx.get('snapshot_suffix') or ''
         return summary
 
+    def _summary_save_failed(self, ctx, summary, error):
+        err_str = str(error) or type(error).__name__
+        self.summary_persist_error = err_str
+        self._summary_error_owner = (ctx['task_id'], ctx['conversation_id'])
+        if not self.run_error:
+            self.run_error = err_str
+        if not owns_summary(self, ctx):
+            return
+        self._project_local_unpersisted_summary(ctx, summary)
+        clean_err = translate_system_text(err_str)
+        self.notice(tr(f'运行摘要保存失败：{clean_err}', f'Failed to record run summary: {clean_err}'))
+
     def _project_local_unpersisted_summary(self, ctx: dict, summary: str | None) -> None:
         if not (isinstance(summary, str) and summary.strip()):
-            return
-        if self.conversation is None or self.conversation.get('conversation_id') != ctx.get('conversation_id'):
             return
         last_ts = max((e.created_at or 0.0 for e in self.transcript.entries.values()), default=0.0)
         self.transcript.message({
@@ -1884,7 +1905,6 @@ class ChatController:
         })
 
     def _flush_pending_run_finish(self, service) -> bool:
-        from plumb.contracts.card_copy import translate_system_text
         from plumb.persistence.write_gate import is_transient_storage_busy
 
         ctx = self._pending_run_finish
@@ -1921,17 +1941,11 @@ class ChatController:
                 return False
             self._pending_run_finish = None
             self._pending_run_finish_next_at = 0.0
-            err_str = str(error) or type(error).__name__
-            self.summary_persist_error = err_str
-            if not self.run_error:
-                self.run_error = err_str
-            self._project_local_unpersisted_summary(ctx, summary)
-            clean_err = translate_system_text(err_str)
-            self.notice(tr(f'运行摘要保存失败：{clean_err}', f'Failed to record run summary: {clean_err}'))
+            self._summary_save_failed(ctx, summary, error)
             return False
         self._pending_run_finish = None
         self._pending_run_finish_next_at = 0.0
-        if self.conversation is not None and self.conversation.get('conversation_id') == ctx['conversation_id']:
+        if owns_summary(self, ctx):
             self.transcript.message(reply)
         return True
 
@@ -1988,6 +2002,7 @@ class ChatController:
             self.run_settlement_pending = False
             self.run_dispatch_error = None
             self.summary_persist_error = None
+            self._summary_error_owner = None
             self.state, self.agents, self.agent_id = {}, [], None
             self._last_task_version, self._last_task_version_id = None, None
             self._cached_zero_days = []
@@ -2400,16 +2415,8 @@ class ChatController:
                         '已恢复研究执行，正在继续剩余工单…',
                         'Resumed research execution; continuing remaining work orders…',
                     ))
-                elif self.state.get('status') == 'completed':
-                    self.notice(tr(
-                        '待落库收尾回执已补齐确认：本轮研究已全部完结，无需重复调度。',
-                        'Pending finalization receipts reconciled: research is already completed; no re-dispatch needed.',
-                    ))
                 else:
-                    self.notice(tr(
-                        f'已核对收尾回执（当前任务状态：{self.state.get("status")}）。',
-                        f'Reconciled finalization receipts (current task status: {self.state.get("status")}).',
-                    ))
+                    self.notice(continued_task_notice(self))
             finally:
                 self.poll_version += 1
                 self._bump_cards_locked()
@@ -2467,20 +2474,16 @@ class ChatController:
         self.state_version += 1
 
     def _find_agent(self, identifier):
-        clean = identifier.strip().lstrip('@')
-        selected = [
-            agent for agent in self.agents
-            if clean in (
-                agent.get('agent_id'),
-                agent.get('expert_id'),
-                agent.get('label'),
-                member_name(agent, self.agents),
-            )
-        ]
+        clean = identifier.strip().lstrip('@').casefold()
+        # A copied member ID stays unambiguous even if another member used it as a label.
+        for agent in self.agents:
+            if clean == agent['agent_id'].casefold():
+                return agent
+        selected = [agent for agent in self.agents if clean in member_search_names(agent)]
         if len(selected) != 1:
             raise ValueError(tr(
-                '请按 Ctrl+O 在检视台或使用 /inspect <专家ID> 唯一选择专家。',
-                'Press Ctrl+O in Inspector or run /inspect <expert_id> to uniquely select a specialist.',
+                '无法唯一确定成员。请按 Ctrl+O 选择，或输入 /inspect <成员ID>。',
+                'No unique member found. Select one with Ctrl+O or use /inspect <agent_id>.',
             ))
         return selected[0]
 

@@ -1,11 +1,13 @@
-"""Complete public expert records, projected for reading without changing their meaning."""
+"""Public expert records, projected for reading without changing their meaning."""
 
-import json
 import re
 from datetime import datetime
 
 from plumb.cli.expert_history import context_blocks, session_heading
 from plumb.cli.expert_delivery_history import delivery_history_blocks
+from plumb.cli.expert_transfer import (
+    BODY_FIELDS, REQUEST_FIELDS, decode_field, received_result, record_scope, tool_record,
+)
 from plumb.cli.i18n import is_en, tr
 from plumb.cli.terminal_render import tool_action
 from plumb.cli.streaming_text import object_start, string_prefixes, without_fence
@@ -29,6 +31,7 @@ _LABELS = {
     'aggregatedOutput': '输出', 'exit_code': '退出码', 'exitCode': '退出码',
     'offset': '本页起点', 'limit': '请求上限', 'next_offset': '下一页起点',
     'truncated': '来源是否截断', 'has_more': '来源是否还有内容', 'error': '错误',
+    'content_omitted': '是否省略正文', 'truncation_reason': '截断原因',
     'staging_status': '暂存状态', 'simulation': '仿真标记', 'read_receipt': '读取回执',
     'host_observation_id': '宿主观测编号', 'environment_generation': '环境代次',
 }
@@ -49,6 +52,7 @@ _LABELS_EN = {
     'aggregatedOutput': 'Output', 'exit_code': 'Exit Code', 'exitCode': 'Exit Code',
     'offset': 'Page Offset', 'limit': 'Limit', 'next_offset': 'Next Offset',
     'truncated': 'Source Truncated', 'has_more': 'Has More', 'error': 'Error',
+    'content_omitted': 'Content Omitted', 'truncation_reason': 'Truncation Reason',
     'staging_status': 'Staging Status', 'simulation': 'Simulation', 'read_receipt': 'Read Receipt',
     'host_observation_id': 'Host Observation ID', 'environment_generation': 'Env Generation',
 }
@@ -58,11 +62,12 @@ _STAGES_EN = {'staged': 'Staged, not yet submitted for verification', 'submitted
               'accepted': 'Accepted delivery files'}
 _RAW_FIELDS = {'stdout', 'stderr', 'aggregatedOutput', 'command'}
 _TOOL_LITERAL_FIELDS = _RAW_FIELDS | {'text', 'content'}
+_ACTIVE_STATES = {'running', 'pending', 'in_progress', 'inProgress', 'started', 'delta', 'updated'}
 _TOOL_STATES = {'succeeded': '成功', 'failed': '失败', 'blocked': '受阻', 'cancelled': '已取消',
-                'completed': '已返回', 'pending': '等待中', 'running': '执行中',
+                'completed': '已返回', 'pending': '等待中', 'running': '执行中', 'interrupted': '已中断',
                 'in_progress': '执行中', 'inProgress': '执行中', 'started': '执行中', 'delta': '执行中'}
 _TOOL_STATES_EN = {'succeeded': 'Succeeded', 'failed': 'Failed', 'blocked': 'Blocked', 'cancelled': 'Cancelled',
-                   'completed': 'Returned', 'pending': 'Pending', 'running': 'Running',
+                   'completed': 'Returned', 'pending': 'Pending', 'running': 'Running', 'interrupted': 'Interrupted',
                    'in_progress': 'Running', 'inProgress': 'Running', 'started': 'Running', 'delta': 'Running'}
 
 
@@ -117,10 +122,15 @@ def _entry_blocks(entry, expanded):
     if entry.kind == 'plan':
         return _plan_blocks(entry)
     if entry.kind == 'tool':
-        result = _tool_result(entry)
+        item = entry.item or {}
+        result = received_result(item)
         blocks = [_tool_block(entry, result, entry.key in expanded)]
-        if isinstance(result, dict) and result.get('staging_status') == 'staged':
-            artifacts = _staged_artifacts(result)
+        # Older snapshots carried staged-file references only in the text body.
+        # That fallback supplies links, never pagination or execution status.
+        legacy = result is None and 'result' not in item and not item.get('contentItems')
+        receipt = decode_field(entry.text) if legacy else result
+        if isinstance(receipt, dict) and receipt.get('staging_status') == 'staged':
+            artifacts = _staged_artifacts(receipt)
             if artifacts:
                 blocks.append(_artifact_group(entry.key + ':artifact', artifacts, 'staged'))
         return blocks
@@ -243,35 +253,11 @@ def _fence(text, language=''):
     return fence + language + '\n' + text + ('\n' if not text.endswith('\n') else '') + fence
 
 
-def _decoded(value):
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except ValueError:
-        return value
-
-
-def _tool_result(entry):
-    item = entry.item or {}
-    if 'result' in item:
-        return _decoded(item['result'])
-    if item.get('contentItems'):
-        contents = [_decoded(row['text']) if isinstance(row.get('text'), str) else row
-                    for row in item['contentItems']]
-        return contents[0] if len(contents) == 1 else contents
-    fields = {key: value for key, value in item.items()
-              if key not in ('id', 'callId', 'origin', 'type', 'tool', 'name', 'arguments',
-                             'command', 'status', 'contentItems')}
-    if fields:
-        return fields
-    return _decoded(entry.text) if entry.text else None
-
-
 def _tool_block(entry, result, expanded):
     item = entry.item or {}
-    parts = ['**' + tool_action(entry) + ' · ' + _tool_state(entry, result) + '**']
-    arguments = _decoded(item.get('arguments'))
+    record = tool_record(entry)
+    parts = ['**' + tool_action(entry) + ' · ' + _tool_state(entry, result) + '**', record_scope(record, result)]
+    arguments = decode_field(item.get('arguments'))
     if arguments is not None:
         parts.append(_tool_value(arguments))
     command = item.get('command') or (entry.command if not item else '')
@@ -286,21 +272,16 @@ def _tool_block(entry, result, expanded):
     else:
         parts.append(tr('本条记录没有返回正文。', 'No body returned in this record.'))
     if long:
-        paging = _paging(result)
-        if paging and not expanded:
+        if not expanded and (paging := _paging(result)):
             parts.append(tr('**来源读取范围**\n\n', '**Source Read Range**\n\n') + '\n'.join(paging))
         parts.append(
-            tr('按 Enter 收起输出。', 'Press Enter to collapse output.')
+            tr('按 Enter 收起已收到的输出。', 'Press Enter to collapse received output.')
             if expanded
-            else tr(
-                '按 Enter 展开全部已获取内容；来源分页或截断信息按原回执显示。',
-                'Press Enter to expand full captured output; source pagination/truncation shown verbatim.',
-            )
+            else tr('按 Enter 展开已收到的输出。', 'Press Enter to expand received output.')
         )
     block = _block(entry.key, 'tool', '\n\n'.join(parts), expandable=long, expanded=expanded and long)
     block['search_text'] = '\n\n'.join([*parts, output])
-    block['raw_record'] = {key: getattr(entry, key) for key in (
-        'key', 'agent_id', 'created_at', 'command', 'text', 'item', 'status', 'exit_code', 'streaming')}
+    block['raw_record'] = record
     return block
 
 
@@ -314,6 +295,15 @@ def _tool_state(entry, result):
         else (tr('执行中', 'Running') if entry.streaming else tr('已返回', 'Returned'))
     )
     state = tstates.get(status, status) if status else fallback
+    # Turn settlement can leave a stale live status in an unfinished tool frame.
+    outcome = getattr(entry, 'stream_outcome', None)
+    if (status or entry.status) in _ACTIVE_STATES or (not status and entry.status in ('', 'completed')):
+        if outcome == 'turn_completed':
+            state = tr('本轮结束', 'Turn ended')
+        elif outcome == 'failed':
+            state = tr('本轮失败', 'Turn failed')
+        elif outcome == 'interrupted':
+            state = tr('本轮中断', 'Turn interrupted')
     failure = tstates.get(entry.status) if entry.status in ('failed', 'blocked', 'cancelled') else None
     failure = tr('失败', 'Failed') if any(code not in (None, 0) for code in [entry.exit_code, *_returned_codes(result)]) else failure
     if failure and state != failure:
@@ -329,7 +319,7 @@ def _result_text(entry, result):
     if entry.text and result is None:
         parts.append(_fence(entry.text))
     if entry.text and result is not None and not _contains_output(result, entry.text):
-        if _decoded(entry.text) != result:
+        if decode_field(entry.text) != result:
             parts.append(tr('**执行输出**\n\n', '**Execution Output**\n\n') + _fence(entry.text))
     codes = _returned_codes(result)
     if entry.exit_code is not None and (not codes or any(code != entry.exit_code for code in codes)):
@@ -392,8 +382,10 @@ def _paging(value, path=''):
         return []
     rows = []
     for key, item in value.items():
+        if key in REQUEST_FIELDS or key in BODY_FIELDS:
+            continue
         label = path + _label(key)
-        if key in ('offset', 'limit', 'next_offset', 'truncated', 'has_more'):
+        if key in ('offset', 'limit', 'next_offset', 'truncated', 'has_more', 'content_omitted', 'truncation_reason'):
             rows.append('- ' + label + tr('：', ': ') + _value(item))
         elif isinstance(item, (dict, list)):
             rows.extend(_paging(item, label + ' / '))

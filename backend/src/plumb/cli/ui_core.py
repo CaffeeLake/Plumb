@@ -17,6 +17,7 @@ from plumb.cli.markdown_ft import (
     cell_width,
     flatten_fragment_lines,
 )
+from plumb.cli.settlement_display import current_member_snapshot, summary_failed, summary_pending
 from plumb.contracts.callable_compat import supports_kwarg
 from plumb.cli.sync_renderer import (
     ProgressiveScrollbackCommitter,
@@ -134,12 +135,16 @@ class ChatUICore:
         ws = getattr(getattr(getattr(self.controller, 'terminal', None), 'args', None), 'workspace', None)
         return str(ws) if ws else str(Path.cwd())
 
+    def _display_key(self):
+        # A delayed summary can change the title without another task poll.
+        return current_lang(), summary_pending(self.controller), summary_failed(self.controller)
+
     def active_view_model(self, *, width: int = 80) -> ResearchViewModel:
         if (
             self._cached_vm is not None
             and self._cached_vm_struct_key is not None
             and len(self._cached_vm_struct_key) >= 3
-            and self._cached_vm_struct_key[2] == current_lang()
+            and self._cached_vm_struct_key[2] == self._display_key()
             and self._cached_vm_struct_key[0] == getattr(self.controller, 'state_version', self._cached_vm_struct_key[0])
         ):
             return self._cached_vm
@@ -203,7 +208,6 @@ class ChatUICore:
 
     def view_model(self, *, now: float | None = None, width: int = 80) -> ResearchViewModel:
         from plumb.cli.expert_projection import expert_rows
-        from plumb.cli.i18n import current_lang
         from plumb.cli.working import elapsed_text, frame_at
 
         ctrl = self.controller
@@ -212,7 +216,7 @@ class ChatUICore:
         tool_rev = getattr(transcript, 'tool_revision', 0)
         dlg = getattr(ctrl, 'dialogue', None)
         state = ctrl.state if isinstance(ctrl.state, dict) else {}
-        agents = getattr(ctrl, 'agents', ()) or ()
+        agents = current_member_snapshot(state, getattr(ctrl, 'agents', ()) or ())
         state_ver = getattr(ctrl, 'state_version', None)
         carousel_s = getattr(self.scheduler, 'carousel_s', SwarmSlotScheduler.CAROUSEL_SECONDS)
         slot_rotation_tick = int(wall_now // carousel_s) if carousel_s > 0 else 0
@@ -222,7 +226,7 @@ class ChatUICore:
         struct_key = (
             state_ver if state_ver is not None else getattr(ctrl, 'poll_version', None),
             tool_rev,
-            current_lang(),
+            self._display_key(),
             int(width),
             slot_rotation_tick,
             id(state),
@@ -235,7 +239,6 @@ class ChatUICore:
             bool(getattr(ctrl, 'exiting', False)),
             bool(getattr(ctrl, '_settlement_reconcile_needed', False)),
             bool(getattr(ctrl, 'run_settlement_pending', False)),
-            bool(getattr(ctrl, '_pending_run_finish', None) is not None),
             getattr(dlg, 'reply_state_text', ''),
             bool(getattr(ctrl, 'needs_onboarding', False)),
         )
@@ -430,8 +433,8 @@ class ChatUICore:
         folded = len(new_commits) - self.MAX_HISTORICAL_COMMIT_LINES
         fold_notice: list[FragmentLine] = [
             [('class:text.muted', tr(
-                f'  ⋯ 已折叠更早的 {folded} 行历史对话以保证终端流畅（按 Ctrl+O 检视台可查阅完整记录）',
-                f'  ⋯ Folded {folded} earlier historical lines for smooth scrolling (press Ctrl+O for full log)',
+                f'  ⋯ 已折叠更早的 {folded} 行历史对话，本次仅显示最近 {self.MAX_HISTORICAL_COMMIT_LINES} 行。',
+                f'  ⋯ Folded {folded} earlier lines of conversation. Showing the last {self.MAX_HISTORICAL_COMMIT_LINES} lines.',
             ))],
             [],
         ]
