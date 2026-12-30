@@ -258,6 +258,10 @@ class ProductOperations:
     def _scheduled_dispatch(self, task_id, mode, options):
         if mode == 'research':
             return self._drive_research(task_id)
+        from plumb.service.debug_expert import is_debug_expert_task
+
+        if is_debug_expert_task(self._store, task_id):
+            return self.run_debug_expert(task_id)
         self._require_execution_target(task_id)
         return self._run_adaptive(task_id)
 

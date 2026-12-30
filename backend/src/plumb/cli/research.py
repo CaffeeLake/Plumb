@@ -16,8 +16,16 @@ COMMANDS = frozenset({
 })
 
 
-def add_research_parsers(sub):
-    start = sub.add_parser('start-research', help='Import versioned artifacts under a new contract.')
+def _add_trailing_transport(parser):
+    parser.add_argument('--transport', dest='executor_transport', choices=('exec', 'app-server'),
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+
+def add_research_parsers(sub, *, common=None):
+    parent_list = [common] if common is not None else []
+    start = sub.add_parser('start-research', parents=parent_list,
+                           help='Import versioned artifacts under a new contract.')
+    _add_trailing_transport(start)
     for name in ('scope', 'goal'):
         start.add_argument(f'--{name}', required=True)
     for name, kind in (('rounds', int), ('tokens', int), ('wall', float), ('cost', float)):
@@ -29,35 +37,49 @@ def add_research_parsers(sub):
                        help='Import an explicitly acquired source receipt; repeat for multiple receipts.')
     start.add_argument('--regime', choices=('A', 'B', 'C', 'DAG'), default='DAG')
     start.add_argument('--max-cycles', type=int, default=1)
-    start.add_argument('--profile', '--workflow-profile', dest='workflow_profile',
-                       choices=WORKFLOW_PROFILE_CHOICES, default=argparse.SUPPRESS,
-                       help='Workflow profile for research task execution.')
+    if common is None:
+        start.add_argument('--profile', '--workflow-profile', dest='workflow_profile',
+                           choices=WORKFLOW_PROFILE_CHOICES, default=argparse.SUPPRESS,
+                           help='Workflow profile for research task execution.')
     start.add_argument('--deployment', help='JSON file containing the exact deployment contract.')
     start.add_argument('--authorize-execution', action='store_true',
                        help='Authorize only the supplied deployment and probe contract.')
     for name in ('research-state', 'run-research', 'enqueue'):
-        sub.add_parser(name).add_argument('task_id')
-    publication = sub.add_parser('retry-publication', help='Retry strict publication without resuming research.')
+        p = sub.add_parser(name, parents=parent_list)
+        _add_trailing_transport(p)
+        p.add_argument('task_id')
+    publication = sub.add_parser('retry-publication', parents=parent_list,
+                                 help='Retry strict publication without resuming research.')
+    _add_trailing_transport(publication)
     publication.add_argument('task_id')
-    takeover = sub.add_parser('takeover', help='Reconcile owned resources before optional resumption.')
+    takeover = sub.add_parser('takeover', parents=parent_list,
+                              help='Reconcile owned resources before optional resumption.')
+    _add_trailing_transport(takeover)
     takeover.add_argument('task_id')
     takeover.add_argument('--resume', action='store_true')
-    review = sub.add_parser('re-review', help='Queue a correction of a failed independent review.')
+    review = sub.add_parser('re-review', parents=parent_list,
+                            help='Queue a correction of a failed independent review.')
+    _add_trailing_transport(review)
     review.add_argument('task_id')
     review.add_argument('review_work_order_id', help='The settled unsuccessful review work order.')
     review.add_argument('--reason', required=True, help='The concrete reason for reassessment.')
-    sub.add_parser('scheduler-tick', help='Drive one pass over the persistent queue.')
-    work = sub.add_parser('work', help='Continuously drive the persistent queue until interrupted.')
+    tick = sub.add_parser('scheduler-tick', parents=parent_list,
+                          help='Drive one pass over the persistent queue.')
+    _add_trailing_transport(tick)
+    work = sub.add_parser('work', parents=parent_list,
+                          help='Continuously drive the persistent queue until interrupted.')
+    _add_trailing_transport(work)
     work.add_argument('--interval', type=float, default=1.0)
-    _add_knowledge_parsers(sub)
+    _add_knowledge_parsers(sub, parents=parent_list)
 
 
-def _add_knowledge_parsers(sub):
-    search = sub.add_parser('knowledge', help='Search this task\'s applicable facts.')
+def _add_knowledge_parsers(sub, *, parents=()):
+    search = sub.add_parser('knowledge', parents=list(parents), help='Search this task\'s applicable facts.')
     search.add_argument('task_id')
     search.add_argument('--query', default='')
     for name in ('knowledge-action', 'learning-action'):
-        command = sub.add_parser(name, help='Apply a lifecycle action with an explicit JSON payload.')
+        command = sub.add_parser(name, parents=list(parents),
+                                 help='Apply a lifecycle action with an explicit JSON payload.')
         command.add_argument('task_id')
         command.add_argument('action')
         command.add_argument('--payload', help='JSON object file; omitted means an empty object.')

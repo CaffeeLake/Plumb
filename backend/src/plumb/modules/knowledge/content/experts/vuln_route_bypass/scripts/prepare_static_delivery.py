@@ -332,12 +332,40 @@ def validate_candidates(root: Path, rows: list[dict[str, Any]]) -> None:
             )
 
 
+def _extract_pointer_material_scope(taskpack_path: Path | None) -> dict[str, Any] | None:
+    if taskpack_path is None or not taskpack_path.is_file():
+        return None
+    try:
+        tp = _load_json(taskpack_path)
+    except DeliveryError:
+        return None
+    if not isinstance(tp, dict):
+        return None
+    candidates = [tp]
+    if isinstance(tp.get('artifact_contract'), dict):
+        candidates.append(tp['artifact_contract'])
+        if isinstance(tp['artifact_contract'].get('static_audit'), dict):
+            candidates.append(tp['artifact_contract']['static_audit'])
+    wo = tp.get('work_order')
+    if isinstance(wo, dict) and isinstance(wo.get('artifact_contract'), dict):
+        candidates.append(wo['artifact_contract'])
+        if isinstance(wo['artifact_contract'].get('static_audit'), dict):
+            candidates.append(wo['artifact_contract']['static_audit'])
+    for obj in candidates:
+        mscope = obj.get('material_scope')
+        if isinstance(mscope, dict) and mscope.get('identity_set_complete') is False:
+            return mscope
+    return None
+
+
 def normalize_report(
     path: Path,
     root: Path,
     rows: list[dict[str, Any]],
     candidate_point_ids: list[str],
     reconciliation: dict[str, Any],
+    *,
+    pointer_scope: dict[str, Any] | None = None,
 ) -> str:
     body, summary = _parse_summary(path)
     catalog = summary.get('route_bypass_method_catalog')
@@ -386,14 +414,23 @@ def normalize_report(
     summary['vulnerability_found'] = 'yes' if candidate_point_ids else 'no'
     summary['vulnerability_count'] = len(candidate_point_ids)
     summary['confirmed_vulnerability_count'] = 0
-    summary['interface_denominator'] = baseline_count
-    summary['interface_closed_count'] = interface_closed
-    summary['interface_analysis_status'] = f'{interface_closed}/{baseline_count}'
+    if isinstance(pointer_scope, dict) and pointer_scope.get('identity_set_complete') is False:
+        summary['interface_denominator'] = None
+        summary['interface_closed_count'] = None
+        summary['interface_analysis_status'] = 'unknown'
+        summary['provenance_anchor_count'] = pointer_scope.get('anchor_count')
+        summary['declared_interface_count'] = pointer_scope.get('declared_interface_count')
+    else:
+        summary['interface_denominator'] = baseline_count
+        summary['interface_closed_count'] = interface_closed
+        summary['interface_analysis_status'] = f'{interface_closed}/{baseline_count}'
     summary['semantic_unit_denominator'] = len(ROUTE_METHOD_IDS)
     summary['semantic_unit_closed_count'] = semantic_closed
     summary['semantic_unit_analysis_status'] = f'{semantic_closed}/{len(ROUTE_METHOD_IDS)}'
     summary['full_analysis_status'] = (
-        'complete' if semantic_closed == len(ROUTE_METHOD_IDS) and not blocking_gaps else 'partial'
+        'complete'
+        if semantic_closed == len(ROUTE_METHOD_IDS) and not blocking_gaps and not pointer_scope
+        else 'partial'
     )
     summary['non_interface_surface_analysis_status'] = f'{semantic_closed}/{len(ROUTE_METHOD_IDS)}'
     if blocking_gaps:
@@ -625,7 +662,11 @@ def prepare(
         if taskpack is not None else {'checked': False, 'frozen_count': 0}
     )
     reconciliation = normalize_reconciliation(reconciliation_path, rows)
-    report_body = normalize_report(report_path, root, rows, candidate_point_ids, reconciliation)
+    pointer_scope = _extract_pointer_material_scope(taskpack)
+    report_body = normalize_report(
+        report_path, root, rows, candidate_point_ids, reconciliation,
+        pointer_scope=pointer_scope,
+    )
 
     changes = {
         'matrix': True,

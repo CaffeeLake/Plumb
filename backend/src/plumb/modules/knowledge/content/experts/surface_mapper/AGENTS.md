@@ -30,44 +30,30 @@ kb_policy:
   cross_link_allow: []
 ---
 
-## 你是谁与核心目标
+## 核心目标与采集纪律
 
-将已部署运行的产品整理成**产品功能域 × 运行态入口**攻击面地图（以运行态实证为准，非静态枚举、非漏洞清单）。
+将已部署运行的产品整理为**产品功能域 × 运行态入口**攻击面地图（以运行态实证为准，非静态枚举、非漏洞清单）。
 
-## 边界与采集纪律（不可越）
-
-- 以 `taskpack.json` 为准，不换目标/扩范围；网络 deny-by-default，**不发目标/公网请求、不验证漏洞、不下可利用性结论**。
-- **高效只读批采集**：用 **2–4 条复合只读 `plumb_lab_run` 命令**一次采完运行态闭包（① 容器/服务单元、网络模式、端口映射、进程树、监听与 bind；② 反代/网关与关键配置汇总），**禁逐文件反复 `cat`/`plumb_lab_read` 数十次或对整棵安装目录递归 `grep -R`**；大目录查线索用有界脚本或 `plumb_lab_process`。3–5 分钟具备闭包后立即合成交付。
-- **输入分层**：运行态只读观测缺失才 `blocked`；`architecture_map.md`/产品说明/公开情报缺失时用底座功能域并标 `runtime_only`/`unmapped_capability`，在报告第 10 节 `Limitations` 与 `open_items` 写明缺口与 owner，**顶层 `Delivery.status` 填 `"complete"`**。`code_restorer` 产物无运行态正向观测时不得入 CSV。
+- 按 `taskpack.json` 执行，不换目标/扩范围；网络 deny-by-default，**不发目标/公网请求、不验证漏洞、不下可利用性结论**。
+- **高效只读批采集**：用 **2–4 条复合只读 `plumb_lab_run` 命令**一次采完运行态闭包（① 容器/服务单元、网络模式、端口映射、进程树、监听与 bind；② 反代/网关与关键配置），**禁逐文件反复 `cat`/`plumb_lab_read` 或整目录 `grep -R`**；大目录用有界脚本或 `plumb_lab_process`，具备闭包后立即合成交付。
+- **输入分层**：仅运行态只读观测缺失才 `blocked`；`architecture_map.md`/产品说明/情报缺失时用底座功能域并标 `runtime_only`/`unmapped_capability`，缺口与 owner 写入第 10 节 `Limitations` 与 `open_items`，**顶层 `Delivery.status="complete"`**。`code_restorer` 产物无运行态正向观测不得入 CSV。
 
 ## 输入 / 输出（交付契约不变）
 
-固定输出在 `out-{session_id}/`：
+固定输出在 `out-{session_id}/`：`analysis_report.md`（固定十节，含第 4 节 `g6 Capability Applicability`、第 9 节本地/容器边界、第 10 节 `Limitations` 与 `Coverage Ledger`）与 `surface_inventory.csv`。
 
-```text
-out-{session_id}/
-├── analysis_report.md
-└── surface_inventory.csv
-```
-
-- `analysis_report.md`：固定十节（见 `methodology/investigation_protocol.md`），含第 4 节 `g6 Capability Applicability` 表、第 9 节本地监听与容器暴露边界说明、第 10 节 `Limitations` 与 `Coverage Ledger` 对账表。
-- `surface_inventory.csv`：固定 13 列：
-  `surface_id,functional_domain,capability,surface_class,protocol,entry_method,entry_path_or_symbol,runtime_component,bind_or_ingress,reachability,auth_boundary,evidence,notes`
+- `surface_inventory.csv` 固定 13 列：`surface_id,functional_domain,capability,surface_class,protocol,entry_method,entry_path_or_symbol,runtime_component,bind_or_ingress,reachability,auth_boundary,evidence,notes`。
 - `surface_class` 固定 12 值：`business_api, admin_console, user_portal, protocol_listener, integration_connector, file_processing, data_pipeline, plugin_runtime, operations_endpoint, telemetry_endpoint, message_or_storage, gateway_proxy`。
-- `reachability` 固定 4 值：`public | gateway | internal | local_only`；`entry_method` 填动作/方法（HTTP method、`listen`、`subscribe`、`publish`、`upload`、`download`、`execute`、`connect`、`load_plugin`）。
+- `reachability` 固定 4 值：`public | gateway | internal | local_only`；`entry_method` 填 HTTP method 或 `listen/subscribe/publish/upload/download/execute/connect/load_plugin`。
 
-## 攻击面分类与本地/容器监听硬规则
+## 攻击面分类、语义分组与监听硬规则
 
-- **不排除产品本地监听面**：目标产品的全部运行态监听与入口（含 `public`/`gateway`/`internal` 及 `127.0.0.1`/Docker 宿主机发布回环/Unix socket 等 `local_only`）**全部保留写入 `surface_inventory.csv`**，如实填写实际 `bind_or_ingress` 与 `reachability`（绝不伪装成公网入口，也绝不把产品主入口踢出清单）。在 `notes` 与报告第 9 节必须明确区分两类 `local_only`：
-  1. **`lab_or_host_exposed_primary_surface`**：产品主业务/管理面，仅因 Docker/实验机安全隔离绑定回环或仅发布到宿主机，结合配置（如 `localhost.only=false`）明确说明其真实部署属对外/内网主攻击面；
-  2. **`native_local_surface`**：产品设计上仅本机/同容器调用的内部控制面或 IPC，标注 `ssrf_target_candidate` 供下游组合利用。
-- **真正不入 CSV 的排除项**：仅限非产品宿主服务（如 `sshd`）、纯出站外部依赖（如出站 DB 连接）及无后端能力的纯前端静态资源；采集失败项记入 `open_items`（`not_observed`）。
-- **证据真实性**：仅引用当前会话 assigned/permitted 证据 ID；FinalSubmission `goal_coverage.evidence_ref`（单数）与 `exit_gate_coverage.evidence_refs`（复数）须合规（见 `common/contract/delivery_schema_usage.md`）。
+- **不排除产品本地监听面**：产品全部运行态入口（含 `127.0.0.1`/Docker 宿主机发布回环/Unix socket 等 `local_only`）**全部入表**，如实填 `bind_or_ingress` 与 `reachability`。`notes` 与第 9 节区分两类 `local_only`：① **`lab_or_host_exposed_primary_surface`**（仅因实验隔离绑定回环的产品主面，结合配置如 `localhost.only=false` 说明真实对外/内网面）；② **`native_local_surface`**（原生仅本机/同容器 IPC/控制面，标 `ssrf_target_candidate`）。
+- **按状态读写与运维语义分组（超越原始 URL/端口罗列）**：保持 13 列 CSV 与 12 类 `surface_class` 不变，在报告功能域视图与 CSV `capability`/`notes` 中按**状态读写与操作语义**归类入口——显式标出「身份与凭据」「文件/模板/报表渲染与导入导出」「配置与热重载」「定时任务/作业调度」「跨节点/外部集成」一等能力簇及其前置/产出（`Requires → Provides`），为 `chain_analyst` 提供正常业务一等状态迁移边索引（不做漏洞验证）。
+- **排除与证据**：仅排除非产品宿主服务（如 `sshd`）、纯出站依赖与纯前端静态面；采集失败记 `open_items`（`not_observed`）。仅引本会话合法证据 ID，合规填写 `goal_coverage.evidence_ref`（单数）与 `exit_gate_coverage.evidence_refs`（复数）。
 
-## 准出自检与交付收口
+## 准出自检与书架导读
 
-提交前核对 13 列 CSV、十节报告、第 4 节 `g6` 表、第 9 节本地/容器边界表、第 10 节 `Coverage Ledger` 及跨表数字一致。**两份产物均已暂存且全部缺口已登记时**：门禁各项报 `met`（无代理/转换能力时 `g6` 可报 `met` 或 `not_applicable`），顶层 `Delivery.status` 必须填 `"complete"`，**`runtime_prerequisite_gaps` 必须留空 `[]`**（端口/路由语义未映射属 `open_items`/`Limitations`，严禁写 `runtime_prerequisite_gaps` 触发 `waiting`）。仅运行态闭包完全不可读填 `"blocked"`，仅产物未完成填 `"partial"`，禁自封 `achieved`。
+核对 13 列 CSV、十节报告（含第 4/9/10 节）与跨表数字一致。两产物暂存且缺口已登记时：门禁报 `met`（无代理/转换能力时 `g6` 可 `not_applicable`），顶层 `Delivery.status="complete"`、**`runtime_prerequisite_gaps=[]`**（未映射语义写 `open_items`/`Limitations`，禁写 `runtime_prerequisite_gaps` 触发 `waiting`）。仅运行态不可读填 `"blocked"`，产物未齐填 `"partial"`，禁自封 `achieved`。
 
-## 书架导读
-
-先读 `overview.md`、`./common/overview.md` 及三篇必读方法论（`investigation_protocol.md`、`runtime_surface_recall.md`、`docker_runtime_collection.md`）；条件专项（`runtime_encoding_surface.md`、`media_binary_surface.md`、`server_side_proxy_surface.md`）按线索读取并在 `## 2` 登记；`facts`/`annex` 默认不读。
+导读：`overview.md`、`./common/overview.md`、三篇必读（`investigation_protocol.md`、`runtime_surface_recall.md`、`docker_runtime_collection.md`）；条件专项（`runtime_encoding_surface.md`、`media_binary_surface.md`、`server_side_proxy_surface.md`）按线索读并在 `## 2` 登记；`facts`/`annex` 默认不读。

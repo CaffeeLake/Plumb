@@ -253,7 +253,7 @@ def _default_service() -> PlumbService:
     workspace = resolve_workspace()
     from plumb.runtime_boot import configure_runtime
 
-    runtime_config, transport = configure_runtime(workspace)
+    runtime_config, transport = configure_runtime(workspace, 'app-server')
     product_id = os.environ.get(PRODUCT_ENV)
     if not product_id:
         raise ValueError(f'Set ${PRODUCT_ENV}.')

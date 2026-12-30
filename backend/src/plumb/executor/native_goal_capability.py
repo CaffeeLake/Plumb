@@ -32,8 +32,6 @@ def validate_native_goal(request, transport):
     if transport != 'app-server' or request.role != 'expert' or profile_for(request) != 'structured':
         raise capability_error('Native goals require an app-server structured author expert.')
     features = request.capability_request.features
-    if 'subagents' in features.required:
-        raise capability_error('Native goals combined with subagents have not been verified.')
     objective = dict(features.parameters).get(OBJECTIVE)
     if not isinstance(objective, str) or not objective.strip() or len(objective) > 4000:
         raise capability_error('Native goal objective must be non-empty and at most 4000 characters.')

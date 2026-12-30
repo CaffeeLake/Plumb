@@ -1009,10 +1009,18 @@ class KernelLoop:
     def _attach_tools(self, request):
         if self._host_tools is None:
             return request
+        from plumb.contracts.host_tools import grant_for
         from plumb.executor.preflight import compatible_host_request
 
+        grant = grant_for(self._store, request.task_id) or {}
+        local_only = bool(
+            not grant.get('node')
+            and not grant.get('lab_observation')
+            and grant.get('local_session_tools')
+        )
         return compatible_host_request(request, self._host_tools.attach(request),
-            supports_host_tools=getattr(self._executor, 'supports_host_tools', False))
+            supports_host_tools=getattr(self._executor, 'supports_host_tools', False),
+            local_session_only=local_only)
 
     def _invalidate_cancel_cache(self, task_id=None, session_id=None):
         lock = getattr(self, '_cancel_lock', None)

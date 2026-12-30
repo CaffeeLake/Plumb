@@ -223,17 +223,33 @@ def probe_command(request, transport):
 
 
 def _identity_mismatch(request, expected, receipt, guidance):
+    from plumb.contracts.i18n import tr
+
     recorded = receipt or {}
     fields = _identity_fields(recorded, expected)
-    reason = '能力回执与当前执行器不匹配；失配字段：' + ', '.join(fields) + '。'
+    fields_str = ', '.join(fields)
+    reason = tr(
+        f'能力回执与当前执行器不匹配；失配字段：{fields_str}。',
+        f'Capability receipt does not match current executor; mismatched fields: {fields_str}.',
+    )
     if 'binary' in fields:
         before = recorded.get('binary') or {}
         after = expected['binary']
-        reason += f' 当前二进制：{after["path"]}；回执二进制：{before.get("path", "未记录")}。'
+        reason += tr(
+            f' 当前二进制：{after["path"]}；回执二进制：{before.get("path", "未记录")}。',
+            f' Current binary: {after["path"]}; receipt binary: {before.get("path", "unrecorded")}.',
+        )
         changed = [key for key in ('size', 'mtime_ns') if before.get(key) != after[key]]
         if changed:
-            reason += ' 二进制元数据差异：' + ', '.join(changed) + '。'
-    reason += f' 回执时间：{recorded.get("recorded_at", "未记录")}；回执文件：{capability_path(request)}。'
+            diff_str = ', '.join(changed)
+            reason += tr(
+                f' 二进制元数据差异：{diff_str}。',
+                f' Binary metadata differences: {diff_str}.',
+            )
+    reason += tr(
+        f' 回执时间：{recorded.get("recorded_at", "未记录")}；回执文件：{capability_path(request)}。',
+        f' Receipt recorded_at: {recorded.get("recorded_at", "unrecorded")}; receipt file: {capability_path(request)}.',
+    )
     error = capability_error(reason + guidance, state='mismatch', receipt=receipt)
     # Diagnostic values stay restricted to local binary identity; provider URLs and config
     # contents do not belong in reports. Field names identify all other mismatches.
@@ -254,13 +270,21 @@ def _identity_fields(receipt, expected):
 
 
 def _load_receipt(request, expected, guidance, *, snapshot=None):
+    from plumb.contracts.i18n import tr
+
     snapshot = snapshot if snapshot is not None else read_snapshot(capability_path(request))
     location = snapshot.path
     if snapshot.state == 'missing':
-        raise capability_error('执行器尚未完成首次自检，缺少能力回执：' + str(location) + guidance,
-                               state='missing')
+        raise capability_error(
+            tr('执行器尚未完成首次自检，缺少能力回执：', 'Executor has not completed initial self-check; capability receipt missing: ')
+            + str(location) + guidance,
+            state='missing',
+        )
     if snapshot.state:
-        raise capability_error('能力回执无法读取：' + str(location) + guidance, state='unreadable')
+        raise capability_error(
+            tr('能力回执无法读取：', 'Capability receipt could not be read: ') + str(location) + guidance,
+            state='unreadable',
+        )
     body = snapshot.body
     native = bool(request.capability_request
                   and 'subagents' in request.capability_request.features.required)
@@ -277,8 +301,11 @@ def _load_receipt(request, expected, guidance, *, snapshot=None):
                                            for key, value in identity.items())), None)
     if prior is None:
         variant = expected['profile'] + (' + subagents' if native else '')
-        raise capability_error('当前配置尚无 ' + variant + ' 能力回执：' + str(location) + guidance,
-                               state='missing_profile')
+        raise capability_error(
+            tr(f'当前配置尚无 {variant} 能力回执：', f'No {variant} capability receipt for current configuration: ')
+            + str(location) + guidance,
+            state='missing_profile',
+        )
     return prior
 
 
@@ -371,17 +398,27 @@ def require_capability(request, executable, model, provider, transport):
     is_native_goal = native_goal_requested(request)
     if is_native_goal:
         validate_native_goal(request, transport)
-    native_subagents = bool(request.capability_request
-                            and 'subagents' in request.capability_request.features.required)
+    native_subagents = bool(
+        request.capability_request
+        and (
+            'subagents' in request.capability_request.features.required
+            or (
+                'subagents' in request.capability_request.features.optional
+                and transport == 'app-server'
+                and profile in ('structured', 'native_read')
+                and not request.lab_observation_mode
+            )
+        )
+    )
     policy = list(profile_settings(profile, native_subagents=native_subagents))
 
     available_features = []
     available_parameters = []
     if transport == 'app-server':
         available_features.append('images')
-        if profile in ('structured', 'native_read') and not request.lab_observation_mode and not is_native_goal:
+        if profile in ('structured', 'native_read') and not request.lab_observation_mode:
             available_features.append('subagents')
-        if profile == 'structured' and request.role == 'expert' and not native_subagents:
+        if profile == 'structured' and request.role == 'expert':
             available_features.append('native_goal')
             available_parameters.append('native_goal_objective')
 
@@ -448,10 +485,16 @@ def capability_identity(request, executable, model, provider, transport):
 
 
 def require_ordinary_receipt(request, expected, *, snapshot=None):
+    from plumb.contracts.i18n import tr
+
     profile, transport = expected['profile'], expected['transport']
     native_subagents = bool(request.capability_request
                             and 'subagents' in request.capability_request.features.required)
-    guidance = '；请在系统终端运行自检（不在 Plumb 对话输入框执行、不恢复研究任务）：' + probe_command(request, transport)
+    cmd_str = probe_command(request, transport)
+    guidance = tr(
+        f'；请在系统终端运行自检（不在 Plumb 对话输入框执行、不恢复研究任务）：{cmd_str}',
+        f'; run self-check in your system terminal (not inside Plumb chat composer): {cmd_str}',
+    )
     receipt = request.capability_receipt
     if receipt is None:
         receipt = _load_receipt(request, expected, guidance, snapshot=snapshot)
@@ -460,15 +503,22 @@ def require_ordinary_receipt(request, expected, *, snapshot=None):
     if request.capability_request:
         negotiation = negotiate(request.capability_request, receipt)
         if not negotiation.supported:
-            error = capability_error('请求的执行器能力未在已观测回执中满足。' + guidance,
-                                     state='unsupported', receipt=receipt)
+            error = capability_error(
+                tr('请求的执行器能力未在已观测回执中满足。', 'Requested executor capabilities are not satisfied in observed receipt.')
+                + guidance,
+                state='unsupported', receipt=receipt,
+            )
             error.diagnostics.update(negotiation.diagnostics(),
                                      requested_capabilities=request.capability_request.as_dict())
             raise error
     if receipt.get('policy_settings') != list(profile_settings(profile, native_subagents=native_subagents)):
-        raise capability_error('能力回执已过期：工具策略已更新，当前配置尚未完成自检；'
-                               '本次未启动执行器。回执：' + str(capability_path(request)) + guidance,
-                               state='stale', receipt=receipt)
+        raise capability_error(
+            tr(
+                '能力回执已过期：工具策略已更新，当前配置尚未完成自检；本次未启动执行器。回执：',
+                'Capability receipt is stale: tool policy changed and current config has not been re-checked; executor was not started. Receipt: ',
+            ) + str(capability_path(request)) + guidance,
+            state='stale', receipt=receipt,
+        )
     if problem := semantic_receipt_problem(receipt, request):
         raise capability_error(problem + guidance, state='stale', receipt=receipt)
     return _require_observed_receipt(request, receipt, profile, native_subagents, guidance)
@@ -559,7 +609,8 @@ def catalog_problem(names, opaque, profile, expected, *, documentation_search=Fa
     bridge = set(SUBAGENT_TOOLS) if native_subagents else set()
     hosted = {'web_search', 'web_search_preview'} if documentation_search else set()
     # app-server answers this control request with empty answers; it grants no research access.
-    controls = {'request_user_input'} if transport == 'app-server' else set()
+    # When native goals are enabled on app-server, Codex may also surface built-in goal tools.
+    controls = {'request_user_input', 'create_goal', 'get_goal', 'update_goal'} if transport == 'app-server' else set()
     unknown = set(names) - set(expected) - native - hosted - controls - bridge
     if unknown:
         return 'Tools outside the declared profile remain exposed: ' + ', '.join(sorted(unknown))

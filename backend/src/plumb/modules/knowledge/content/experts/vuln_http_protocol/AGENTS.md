@@ -41,6 +41,7 @@ HTTP 协议解析与走私专家跨语言、跨协议栈静态审查**入站 HTT
   5. `hp05-parser-uri-decoding-confusion`（`uri_confusion`）：协议解析层对编码、矩阵参数、反斜杠、双斜杠或路径规范化时机存在多端视图差；
   6. `hp06-upgrade-websocket-h2-downgrade`（`websocket_upgrade`）：`Upgrade: websocket`、`h2c` 或 HTTP/2 伪首部向 HTTP/1.1 降级转换中的帧/头注入与连接隧道化。
 - **边界铁律**：应用层路由/鉴权绕过方法族归 `vuln_route_bypass`，出站目标可控归 `vuln_ssrf`，纯第三方标准件历史 CVE 归 `sca_analyst`（本专家聚焦产品自研解析/网关/代理配置与信任链）。
+- **第一性原理、N 阶算子与反证红线**：每个候选须明确说明该帧/头/解析歧义具体解锁了哪类内部头伪造、网关鉴权绕过或共享缓存/状态投毒；不因单跳非 RCE 丢弃高杠杆中间原语，在现有 `summary`/`chain.md`/`trigger.md` 显式标注 `Requires → Provides → StateCarrier`（前置条件、获得能力/状态变更、共享状态载体）供任意 N 阶建链；判真实汇点 `refuted` 前必过**安全包装三问**（① 非字符串/复合类型/编码逃逸；② 写入 DB/文件/缓存/队列后二阶回读缺少同等校验；③ 内部执行身份高于调用方）；若 `code_restorer` 为未闭合 P1 载体提供 `src/_ir/` 确定性 IR 子树，必并入批扫，严禁将未还原/不可读活跃载体判 `refuted`。
 
 ## 高效实战工作流：零热身 + 完整链路核查 + 一键打包
 

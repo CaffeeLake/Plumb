@@ -8,20 +8,48 @@ from plumb.executor.observation_policy import restrict_request
 from plumb.executor.tool_profiles import capability_error, profile_for, require_capability
 
 
-def compatible_host_request(original, attached, *, supports_host_tools):
+def compatible_host_request(original, attached, *, supports_host_tools, local_session_only=False):
     if original.lab_observation_mode or attached.lab_observation_mode:
         # Hiding host tools would turn a bounded reader into an unrestricted native-read request.
         return restrict_request(replace(attached, lab_observation_mode=True))
+    allowed_local = (
+        'plumb_session_read',
+        'plumb_artifact_submit',
+        'plumb_artifact_submit_batch',
+        'plumb_docs_read',
+        *(('plumb_lab_stage_capability', 'plumb_lab_run') if local_session_only else ()),
+    )
     if (not supports_host_tools and attached.dynamic_tools
-            and all(tool['name'] in ('plumb_session_read', 'plumb_artifact_submit',
-                                    'plumb_artifact_submit_batch', 'plumb_docs_read')
-                    for tool in attached.dynamic_tools)):
-        # Exec can perform local reads and documentation search without a host-tool transport.
+            and all(tool['name'] in allowed_local for tool in attached.dynamic_tools)):
+        # Exec can perform local reads, session-local scripts, and documentation search without a host-tool transport.
         return replace(attached, dynamic_tools=(), call_tool=None, prompt=original.prompt)
     return attached
 
 
+def _can_fallback_without_subagents(request, transport, error) -> bool:
+    if transport != 'app-server':
+        return False
+    from plumb.executor.app_server import _native_subagents_requested
+
+    missing = error.diagnostics.get('missing_features') or ()
+    subagent_only_gap = (
+        error.diagnostics.get('capability_state') in ('missing_profile', 'unverified')
+        or ('subagents' in missing and 'native_goal' not in missing)
+    )
+    return bool(
+        _native_subagents_requested(request)
+        and request.role == 'expert'
+        and request.tool_profile in ('structured', 'native_read')
+        and not request.lab_observation_mode
+        and not request.native_goal_resume
+        and not getattr(request, 'finalization_only', False)
+        and error.diagnostics.get('error_kind') == 'executor_capability_unsupported'
+        and subagent_only_gap
+    )
+
+
 def require_preflight(executor, request, transport):
+    from plumb.executor.app_server import _without_subagents_capability
     from plumb.executor.native_goal_capability import native_goal_requested
 
     request = replace(request, tool_profile=profile_for(request), capability_receipt=None)
@@ -29,9 +57,20 @@ def require_preflight(executor, request, transport):
         raise capability_error(reason, failure_code='unsupported_transport')
     try:
         if native_goal_requested(request):
-            return _goal_preflight(executor, request, transport)
-        return require_capability(request, executor.executable, request.model or executor.model,
-                                  executor.provider, transport)
+            try:
+                return _goal_preflight(executor, request, transport)
+            except ExecutorError as error:
+                if _can_fallback_without_subagents(request, transport, error):
+                    return _goal_preflight(executor, _without_subagents_capability(request), transport)
+                raise
+        try:
+            return require_capability(request, executor.executable, request.model or executor.model,
+                                      executor.provider, transport)
+        except ExecutorError as error:
+            if _can_fallback_without_subagents(request, transport, error):
+                return require_capability(_without_subagents_capability(request), executor.executable,
+                                          request.model or executor.model, executor.provider, transport)
+            raise
     except OSError as error:
         # No Session exists yet to classify local identity-file failures at this boundary.
         raise capability_error('Executor capability preflight could not read local identity: ' + str(error),

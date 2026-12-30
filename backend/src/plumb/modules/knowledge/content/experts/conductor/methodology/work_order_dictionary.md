@@ -39,5 +39,5 @@ evidence_required: ["next_work_orders", "工作单 ID 或空 ID 决策", "目标
 1. **默认直派 `deployment_engineer`**（`purpose="environment"`）：部署期缺工具、缺依赖、初始化失败、启动失败、端口冲突、健康失败或 verifier 归因失败，全部由 `deployment_engineer` 在同一逻辑栈自闭环修复，不回退 `predeploy_planner` 或另派 `env_doctor`。
 2. `deployment_engineer` 完成真实访问验收与首登改密达生产稳态（`RuntimeEnvState(http_reachable)`）后，严禁在无运行态退化或 `runtime_prerequisite_gaps` 时重复派发部署。
 3. **阶段 1–4 严格串联（并发 1）**：`deployment_engineer` → `extractor` → `code_restorer`（字节码/二进制栈必先还原）→ `api_extractor`；`completed_singleton_ports` 禁重派。
-4. **阶段 5 满载并行波次（并发 3–4）**：接口基线就绪后，一次并行派发 3–4 个栈匹配的互补 `vuln_*` 专项主力（吃满 `max_inflight_per_task=4`），严禁跨栈错派二进制专家；`free_auditor`、`review_falsifier`（活靶机态）及 `arch_analyst`/`sca_analyst`/`intel_scout`/`cred_config_hunter`/`surface_mapper`/`predeploy_planner`/`onboarding` 均属 `on_demand_enrichment`，按缺口按需唤醒，不默认铺开。
+4. **阶段 5 满载并行波次与边界缝合（并发 3–4）**：接口基线就绪后，Wave-1 并行派 3–4 个栈匹配 `vuln_*` 与 `cred_config_hunter`（吃满 `max_inflight_per_task=4`，禁跨栈错派二进制）；Wave-2/阶段 6 起，随首批中间原语、新子应用发现或 `static_sweep.handoff_targets`/`handoff_followup` 信号常规调度 **`free_auditor`**（跨类状态缝合与单例退休后的局部增量整理）及 **`cred_config_hunter`**（二阶动态窃取材料离线解包）；`review_falsifier`（活靶机态）、`surface_mapper`、`predeploy_planner` 等 `on_demand_enrichment` 仅按缺口按需唤醒。
 5. **单点失败不中断全局**：并发波次中个别静态专家阻塞或超时，保持其余健康在途单继续运行，绝不停滞整单。

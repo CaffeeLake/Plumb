@@ -52,7 +52,7 @@ validity: {as_of: "2026-10-26", review_by: "2027-04-26", target_range: "已验 v
 
 只收三类来源，缺任一类先判 `partial`：
 
-- `validated_vulnerability_registry`：每个 `verdict=exists` 的后端可利用漏洞，含逐点 `exploit.md`、`runlog.json`、`ev:` 证据。
+- `validated_vulnerability_registry`：每个 `verdict=exists` 的后端可利用漏洞（及 `dynamic_verification_result.json` 中的 `repro_script_path`、`exploitation_conditions`、`ev:` 证据）。
 - `chain_analyst`：完整链、缺口链、`chain.json`、每步脚本与协作请求。
 - 认证与接口上下文：`auth_auditor`、`api_extractor`、`arch_analyst`、`cred_config_hunter` 的相关行与证据。
 

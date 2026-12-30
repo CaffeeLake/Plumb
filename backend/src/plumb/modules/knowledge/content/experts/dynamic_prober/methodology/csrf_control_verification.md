@@ -56,77 +56,30 @@ CSRF、anti-CSRF、per-request token、nonce、challenge-token、hidden field、
 
 ### 2. 通用消解验证通道
 
-以下通道必须按目标证据重新验证，禁止直接继承公开 payload 或另一个产品的结论：
+按目标证据独立验证以下通道，禁直接继承他产品结论，一次只验证一个 channel 的一个 representative shape：
 
-| `resolution_channel` | 需要验证的问题 |
+| `resolution_channel` | 验证问题 |
 |---|---|
-| `token_acquisition_reuse` | 同一响应、初始化请求、错误页、可读状态或既有访问契约能否取得可配对 token，并让 candidate 保持原有身份与候选效应？ |
-| `token_leak` | token/nonce/challenge 是否泄露到响应、模板、日志、重定向、错误页、调试状态或可读配置中，且可与 baseline/candidate/negative 对齐？ |
-| `request_shape_variance` | method、content type、multipart、encoding、message format、stream shape 或协议变体是否落在控制覆盖之外并命中同一 candidate marker？ |
-| `route_method_family` | 已有 route、path normalization、method dispatch 或其他路由族差异能否进入同一 handler 且不改变候选定义？ |
-| `identity_session_bridge` | 已授权访问契约、低权身份、session、API key 或其他身份原语能否建立后续验证所需状态，而不伪造或外扩大权限？ |
-| `origin_referer_resolution` | 可控 Origin/Referer、代理、重定向、resolver 差异或前端语义能否形成控制认可的来源关系，并仍保持三对照？ |
-| `state_prerequisite` | 无副作用初始化、预检请求或既有状态建立能否产生 valid control state，随后 candidate 得到机器可见差异？ |
-| `exemption_boundary_gap` | exempt list、路由族、静态资源、健康检查、内网入口、管理面或错误路径是否未覆盖该请求族？ |
-| `engine_protocol_side_effect` | 协议解析、序列化、模板、脚本引擎、消息通道或其他引擎副作用是否让控制状态失效或产生可观测差异？ |
-
-一次只验证一个 channel 的一个 representative shape。该验证单元的结论仅说明当前控制消解请求是否得到 candidate marker，不自动证明最终漏洞或完整链路。
+| `token_acquisition_reuse` | 响应/初始化/错误页/可读状态能否取得可配对 token 并保持原身份与候选效应？ |
+| `token_leak` | token/nonce/challenge 是否泄露到响应、模板、日志、重定向、错误页或配置中？ |
+| `request_shape_variance` | method、Content-Type、multipart、编码或协议变体是否落于控制覆盖之外？ |
+| `route_method_family` | 路径规范化或方法分发差异能否进入同一 handler 而不改候选定义？ |
+| `identity_session_bridge` | 已授权契约、低权会话或 API key 能否建立后续验证所需状态（不伪造权限）？ |
+| `origin_referer_resolution` | 可控 Origin/Referer、代理或重定向能否满足来源校验并保持三对照？ |
+| `state_prerequisite` | 无副作用初始化或预检能否建立有效控制态使 candidate 产生可见差异？ |
+| `exemption_boundary_gap` | 豁免列表、路由族、健康检查、管理面或错误路径是否漏覆盖该请求族？ |
+| `engine_protocol_side_effect` | 协议解析、序列化、模板或脚本引擎副作用是否令控制态失效？ |
 
 ### 3. 三对照与机器可见 marker
 
-每个消解单元必须保持点级三对照：
+每个消解单元保持点级三对照：`baseline`（基础控制语义）、`candidate`（应用当前 `resolution_channel` 指向原入口与效应）、`negative`（同范围内不应命中 marker 的对照）。`exists` 仅来自机器可见、可归因、可复现 marker 与三对照闭合；拦截页、普通 200、错误文案或模型自述都不是 marker；无 marker 写 `inconclusive`，不得把“控制存在”重写为 `not_exists`，也不得因控制生效就改写原定义或声明 `bypassed`；单点消解成立不自动证明最终漏洞或完整链路。
 
-1. `baseline`：上游定义的 direct/normal 或 low-privilege request shape，用于确认基础控制语义。
-2. `candidate`：应用当前 `resolution_channel` 后的 request shape，仍指向 assigned 入口与候选效应。
-3. `negative`：同一允许/豁免/身份范围内不应命中 marker 的变体，用于排除与环境无关的偶然差异。
+### 4. 过程记录与 `dynamic-verifier/v2` 交付契约
 
-`exists` 只能来自 candidate 的机器可见、可归因、可复现 marker 与三对照闭合；拦截响应、普通 200、错误文案或模型自述都不是 marker。若控制看似失效但没有 marker，写 `inconclusive`。不得把负面对照改成不同候选点，也不得因控制生效就改写原定义或直接 award vulnerability。
+私有过程记录（留存 `$PLUMB_SESSION_WORK/`，不交控制面）包含：`control_resolution`（`control_kind` 语义名禁硬编码框架/字段、`resolution_channel` 或 `observed_unclassified_channel`、`candidate_shape`/`negative_shape` 脱敏且原文落 `ev:`、`marker`、`evidence_refs`、`verified_resolution` 仅三对照闭合为 `true`）、`controls.{baseline,candidate,negative}`、`notes` 与 `conclusion`。未验证时记 `condition_kind=control_resolution_unverified`、最小补证与 `next_owner`。
 
-### 4. runlog 与 verdict 记录
-
-相关 `runlog.json` 应在点级基础字段上增加：
-
-```json
-{
-  "control_resolution": {
-    "control_kind": "<generic-control-semantics>",
-    "resolution_channel": "<one-generic-channel>",
-    "candidate_shape": "<normalized-but-machine-readable-request-or-state-description>",
-    "negative_shape": "<matching-negative-control-description>",
-    "marker": "<machine-visible-marker-or-empty>",
-    "evidence_refs": ["<ev-...>"],
-    "verified_resolution": false
-  },
-  "controls": {
-    "baseline": {"status": "pass|fail|not_tested|no_effect", "marker": "...", "evidence_refs": []},
-    "candidate": {"status": "pass|fail|not_tested|no_effect", "marker": "...", "evidence_refs": []},
-    "negative": {"status": "pass|fail|not_tested|no_effect", "marker": "...", "evidence_refs": []}
-  },
-  "conclusion": "inconclusive"
-}
-```
-
-要求：
-
-1. `control_kind` 使用语义名，禁止硬编码产品、语言、框架或具体 header 字段名。
-2. `resolution_channel` 必须来自通用通道或明确写为 `observed_unclassified_channel`。
-3. `candidate_shape` 记录请求/状态形状，不把完整敏感 token、cookie 或大响应体写进模型上下文；原文落证据面并引用 `ev:`。
-4. `negative_shape` 与 candidate 保持必要同源差异。
-5. `verified_resolution` 只有在 candidate marker 与三对照闭合时才可为 `true`；即便如此，点级 `conclusion` 仍按原候选合同判定，不自动写 `bypassed`。
-6. 未验证时 `conclusion` 为 `inconclusive`，并在 `gap` 记录 `condition_kind=control_resolution_unverified`、最小补充证据和 `next_owner`。
-
-`verdict.md` 必须说明控制拦截是不是当轮 candidate 的观测结果、使用了哪个通道、三对照状态、marker 是否为空，以及未闭合时 why 与下一跳 owner。`verdict_index.csv` 仍保持既有固定列，不新增会破坏合同 schema 的列；补充信息进入 `runlog.json`、`verdict.md` 与 `notes`。（注：在当前 `dynamic-verifier/v2` 单文件轻量交付模式下，上述过程记录仅保留于私有 `work/`，控制面唯一 Final Delivery 仍为 `out-{session_id}/dynamic_verification_result.json`，并在 `verified_vulnerabilities[]` 中通过 `repro_script_path` 与 `exploitation_conditions` 反映复现脚本与控制消解前提。）
+控制面唯一交付为 `out-{session_id}/dynamic_verification_result.json`（`schema: "dynamic-verifier/v2"`）：复现脚本路径写入 `verified_vulnerabilities[].repro_script_path`，控制消解前置写入 `exploitation_conditions`（`summary`/`notes` 简述通道与三对照）；未闭合候选记入 `--outcomes-jsonl work/non_positive_outcomes.jsonl`，不再交付历史多文件产物。
 
 ### 5. 缺口与下一跳 owner
 
-未验证或无法补证时，写可行动 gap，不改成外部输入等待：
-
-- 缺真实请求真值或三对照：`next_owner=dynamic_prober`，注明需要补充的 request shape/marker。
-- 缺身份、session 或访问语义：`next_owner=auth_auditor`，说明需要哪类授权状态而不是要求提权。
-- 缺入口、interface contract 或调用方式：`next_owner=api_extractor`。
-- 缺架构、控制层或依赖归属：`next_owner=arch_analyst`。
-- 缺提取材料或配置材料：`next_owner=extractor`。
-- 缺可用源码理解：`next_owner=code_restorer`。
-- 运行环境或目标入口不可用：`next_owner=deployment_engineer`，并保持 runtime prerequisite gap 语义。
-
-CSRF 控制只是验证中的条件项。上游已有可复用 route bypass、认证或 session 原语时，dynamic_prober 可以验证其能否成为请求伪造控制的消解通道；但没有验证证据时，不得把它当作已绕过，也不得假装通道必然存在。
+未验证或无法补证时写可行动 gap（禁转外部输入等待）：缺请求真值/三对照→`next_owner=dynamic_prober`；缺身份/session 语义→`next_owner=auth_auditor`；缺接口契约→`next_owner=api_extractor`；缺控制层归属→`next_owner=arch_analyst`；缺提取/配置材料→`next_owner=extractor`；缺源码→`next_owner=code_restorer`；运行环境不可用→`next_owner=deployment_engineer`。上游已有 route bypass/session 原语时可实测其能否充当消解通道，无证据前禁当已绕过。

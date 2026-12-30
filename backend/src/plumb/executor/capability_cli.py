@@ -8,7 +8,7 @@ import sys
 import time
 
 from plumb.config import resolve_workspace
-from plumb.runtime_env import apply_env_updates
+from plumb.runtime_env import apply_env_updates, scoped_runtime_env
 from plumb.contracts.callable_compat import supports_kwarg
 from plumb.executor.factory import configured_executor
 from plumb.executor.capability_observation import (
@@ -22,21 +22,23 @@ from plumb.executor.capability_selection import selected_tools
 from plumb.executor.request_context import host_constraint_fields
 
 
-def configured_probe_options(args, *, default_transport='exec'):
+def configured_probe_options(args, *, default_transport='app-server'):
     return _configured_options(args, default_transport)[1]
 
 
 def _configured_options(args, default_transport):
     from plumb.runtime_boot import configure_runtime
 
+    explicit_transport = getattr(args, 'transport', None) or getattr(args, 'executor_transport', None)
     observation = bool(getattr(args, 'lab_observation', False))
     if observation:
-        _validate_observation_args(args)
+        _validate_observation_args(args, explicit_transport=explicit_transport)
     workspace = resolve_workspace(args.workspace)
-    explicit_transport = getattr(args, 'transport', None) or getattr(args, 'executor_transport', None)
     if explicit_transport:
         apply_env_updates({'PLUMB_CODEX_TRANSPORT': explicit_transport})
-    config, default_transport = configure_runtime(workspace, default_transport)
+    config, default_transport = configure_runtime(
+        workspace, default_transport, explicit_transport=explicit_transport,
+    )
     # Bind only this command's environment. No workspace or Codex configuration is edited.
     apply_env_updates({'PLUMB_WORKSPACE': str(workspace)})
     executor = configured_executor(default=default_transport)
@@ -47,7 +49,7 @@ def _configured_options(args, default_transport):
 
         tools = probe_specs() if args.profile == 'structured' else ()
     elif args.profile in ('structured', 'all') and not args.dynamic_tools:
-        tools = configured_host_specs(config)
+        tools = configured_host_specs(config, transport=transport)
     if args.profile == 'dialogue':
         from plumb.contracts.dialogue import dialogue_tool
 
@@ -69,23 +71,25 @@ def _configured_options(args, default_transport):
                if getattr(args, 'observe_seconds', None) is not None else {})}
 
 
-def _validate_observation_args(args):
+def _validate_observation_args(args, *, explicit_transport=None):
     from plumb.executor.observation_probe import validate_selection
 
     if args.dynamic_tools:
         raise ValueError('Lab observation self-check cannot override its tool declarations.')
-    validate_selection(args.profile, args.transport, documentation_search=args.documentation_search,
+    selected_transport = explicit_transport if explicit_transport is not None else args.transport
+    validate_selection(args.profile, selected_transport, documentation_search=args.documentation_search,
                        native_subagents=bool(getattr(args, 'subagents', False)))
 
 
-def configured_host_specs(config):
+def configured_host_specs(config, *, transport='app-server'):
     from plumb.contracts.host_tools import tool_specs
     from plumb.contracts.deployment_policy import policy_from_config
     from plumb.kernel.artifact_staging import artifact_batch_submit_spec, artifact_submit_spec
 
     node = config.compute_node_public()
     node = node if node and node['dedicated'] and node['authorized'] else None
-    grant = {'node': node, 'services': config.research.get('external_services', []),
+    grant = {'node': node, 'local_session_tools': bool(node is None and transport == 'app-server'),
+             'services': config.research.get('external_services', []),
              'environment_workflow': bool(node), 'documentation_search': True, 'network_access': True}
     if node:
         grant['deployment_policy'] = policy_from_config(config.research.get('deployment'))
@@ -126,7 +130,7 @@ def add_probe_arguments(parser, *, all_profiles=False, output=True):
         parser.add_argument('--output', type=Path, help='Write this file; runtime readiness still uses its configured receipt.')
 
 
-def configured_probe_plan(args, *, default_transport='exec'):
+def configured_probe_plan(args, *, default_transport='app-server'):
     config, options = _configured_options(args, default_transport)
     if args.profile != 'all':
         return [options]
@@ -145,7 +149,7 @@ def configured_probe_plan(args, *, default_transport='exec'):
     return plan
 
 
-def run_checks(args, *, out, default_transport='exec'):
+def run_checks(args, *, out, default_transport='app-server'):
     started_monotonic = time.monotonic()
     plan = configured_probe_plan(args, default_transport=default_transport)
     full_matrix = bool(getattr(args, 'full_matrix', False)) or getattr(args, 'profile', None) != 'all'
@@ -367,6 +371,7 @@ def _run_plan(plan, output, out, *, full_matrix=True, started_monotonic: float |
     return 0 if passed else 1
 
 
+@scoped_runtime_env()
 def main():
     started_monotonic = time.monotonic()
     parser = argparse.ArgumentParser(description='Explicit target-free configured executor capability probe')
@@ -374,7 +379,7 @@ def main():
     add_probe_arguments(parser)
     args = parser.parse_args()
     return _run_plan(
-        [configured_probe_options(args)],
+        [configured_probe_options(args, default_transport='app-server')],
         args.output or capability_path(),
         sys.stdout,
         started_monotonic=started_monotonic,

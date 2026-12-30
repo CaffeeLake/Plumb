@@ -320,6 +320,10 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         gated; the line that can't be sanded is untouched). Returns the convergence report.
         """
         self._require_task(task_id)
+        from plumb.service.debug_expert import is_debug_expert_task
+
+        if is_debug_expert_task(self._store, task_id):
+            return self.run_debug_expert(task_id)
         self._require_execution_target(task_id)
         if registration(self._store, task_id):
             return self.run_research(task_id)

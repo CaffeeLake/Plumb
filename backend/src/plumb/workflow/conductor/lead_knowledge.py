@@ -106,6 +106,7 @@ def role_lines(report, roster, *, store=None, task_id=None):
             'spine_next': spine_next,
             'recommended_rce_specialists': recommended_rce,
             **({'static_sweep': static_sweep} if static_sweep is not None else {}),
+            **({'pending_handoff_exposures': view['pending_handoff_exposures']} if view.get('pending_handoff_exposures') else {}),
             'on_demand_enrichment': on_demand_enrichment,
             'completed_singleton_ports': view.get('completed_singleton_ports', {}),
             'completed_audits': view.get('completed_audits', {}),
@@ -150,6 +151,8 @@ def role_lines(report, roster, *, store=None, task_id=None):
                 compact_view['static_sweep'].pop('signals', None)
                 compact_view['static_sweep'].pop('handoff_targets', None)
                 compact_view['static_sweep'].pop('handoff_followup', None)
+            if 'pending_handoff_exposures' in compact_view:
+                compact_view['pending_handoff_exposures'] = compact_view['pending_handoff_exposures'][:3]
             line = 'port_planner_view: ' + json.dumps(compact_view, ensure_ascii=False, separators=(',', ':'))
         return (line,)
 

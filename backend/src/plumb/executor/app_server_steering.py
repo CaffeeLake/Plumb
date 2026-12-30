@@ -103,8 +103,12 @@ class Steering:
                 return True  # The input owner, not the transport, decides any retry.
             raise
         pending = self._retire()
+        ack_turn_id = message['result'].get('turnId')
+        steered_turn = ack_turn_id or pending['fields'].get('turn_id')
+        if steered_turn and hasattr(self.runtime, 'steered_turn_ids'):
+            self.runtime.steered_turn_ids.add(steered_turn)
         self.runtime.transport.publish({'phase': 'input_steer', 'event': 'acknowledged',
-            **pending['fields'], 'ack_turn_id': message['result'].get('turnId'),
+            **pending['fields'], 'ack_turn_id': ack_turn_id,
             'rpc': pending['rpc']})
         if self.runtime.request.input_delivered is not None:
             self.runtime.request.input_delivered(pending['fields']['message_id'])

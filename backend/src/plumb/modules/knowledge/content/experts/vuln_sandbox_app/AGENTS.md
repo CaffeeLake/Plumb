@@ -41,6 +41,7 @@ kb_policy:
   4. `sa04-plugin-extension-host-api-leak`（`plugin_sandbox`）：插件/扩展/规则脚本沙箱中宿主 API 过度授权、跨租户共享对象或类加载隔离失效；
   5. `sa05-custom-dsl-guard-bypass`（`dsl_boundary`）：自研 DSL、策略规则引擎或配置求值器的语法/AST 守卫遗漏与执行逃逸。
 - **边界铁律**：OS/容器/内核/运行时强隔离归 `vuln_sandbox_runtime`；无沙箱声明的直接命令/代码执行归 `vuln_code_exec`；`findings` 顶层必须是**纯字符串数组**（在字符串内写明 `boundary / gap / theory_path`，禁塞嵌套对象）。
+- **第一性原理、N 阶算子与反证红线**：严格建模为「声明沙箱策略 vs 运行期可达对象图」——逐一追踪每个暴露的内置对象、宿主桥接与异常对象，核查经反射/属性链逃逸至宿主原语的可达性；不因单跳非 RCE 丢弃高杠杆中间原语，在现有 `summary`/`chain.md`/`trigger.md` 显式标注 `Requires → Provides → StateCarrier`（前置条件、逃逸获得能力/状态变更、共享状态载体）供任意 N 阶建链；判真实求值汇点 `refuted` 前必过**安全包装三问**（① 非字符串/复合类型/编码逃逸；② 写入 DB/文件/缓存/队列后二阶回读求值缺少同等守卫；③ 内部执行身份高于调用方）；若 `code_restorer` 为未闭合 P1 载体提供 `src/_ir/` 确定性 IR 子树，必并入批扫，严禁将未还原/不可读活跃载体判 `refuted`。
 
 ## 高效实战工作流：零热身 + 差集核查 + 一键打包
 

@@ -23,9 +23,16 @@ class NativeGoalControl:
         params = {'threadId': runtime.state.thread_id, 'status': status, 'origin': 'user'}
         if objective is not None:
             params['objective'] = objective
-        # A lost acknowledgement can still have created a persistent goal.
+        had_created = self.created
+        # A lost acknowledgement can still have created a persistent goal; an explicit
+        # JSON-RPC rejection on initial creation proves no persistent goal was created.
         self.created = True
-        goal = runtime._call('thread/goal/set', params)['goal']
+        try:
+            goal = runtime._call('thread/goal/set', params)['goal']
+        except RpcError:
+            if not had_created and not runtime.state.goal_observed and not runtime.resume_binding:
+                self.created = False
+            raise
         runtime.state.goal, runtime.state.goal_observed = goal, True
         return goal
 
@@ -51,8 +58,11 @@ class NativeGoalControl:
             raise CodexError('Native goal remained active after host pause', cleanup_confirmed=False)
         return goal
 
-    def pause_and_stop(self):
+    def pause_and_stop(self, *, stop_reason: str | None = 'host_goal_paused'):
         self.pause_goal()
+        runner = getattr(self.runtime, 'subagent_runner', None)
+        if runner is not None:
+            runner.stop_all_active(stop_reason=stop_reason)
         self._interrupt_active()
 
     def _interrupt_active(self):

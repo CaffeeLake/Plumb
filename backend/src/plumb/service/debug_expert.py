@@ -114,11 +114,17 @@ def _record_work(service, work, source_context):
             })
 
 
+def is_debug_expert_task(store, task_id: str) -> bool:
+    return any(
+        event.get('kind') == 'debug_expert_started'
+        for event in store.list_events(task_id, kinds=('debug_expert_started',))
+    )
+
+
 def run(service, task_id):
     """Drain only the debug task's explicit work order; the Conductor is never called."""
     service._require_task(task_id)
-    if not any(event.get('kind') == 'debug_expert_started'
-               for event in service._store.list_events(task_id, kinds=('debug_expert_started',))):
+    if not is_debug_expert_task(service._store, task_id):
         raise ValueError('Task was not created through the single-expert debug entrypoint.')
     with task_dispatch_lock(service._store, task_id):
         if service._store.load_task(task_id).record.status == statuses.RUNNING:

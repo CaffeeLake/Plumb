@@ -629,6 +629,20 @@ def build_convergence_audit(store, task_id: str, plan=None) -> dict:
                     for sugg in (gap.get('suggested_experts') or ()):
                         if isinstance(sugg, str) and sugg:
                             gap_requested_experts.add(sugg)
+                for h_item in (view.get('pending_handoff_exposures') or ()):
+                    if isinstance(h_item, dict) and isinstance(h_item.get('target_expert_id'), str):
+                        t_eid = h_item['target_expert_id'].strip()
+                        if t_eid:
+                            gap_requested_experts.add(t_eid)
+                            if t_eid not in candidates:
+                                candidates.append(t_eid)
+                for gap in (view.get('coverage_gaps') or ()):
+                    if isinstance(gap, dict) and gap.get('type') == 'static_slice_incomplete':
+                        owner_eid = str(gap.get('owner') or '').strip()
+                        if owner_eid:
+                            gap_requested_experts.add(owner_eid)
+                            if owner_eid not in candidates:
+                                candidates.append(owner_eid)
                 if view.get('condition_blocked_board'):
                     gap_requested_experts.add('cred_config_hunter')
                 enrichment = (view.get('on_demand_enrichment') or {}).get('experts') or ()
@@ -742,6 +756,7 @@ def build_convergence_audit(store, task_id: str, plan=None) -> dict:
         'verification_condition',
         'runtime_environment',
         'restoration_carriers',
+        'static_slice_incomplete',
     })
     has_open_structural_gap = any(
         g.get('type') in structural_gap_types

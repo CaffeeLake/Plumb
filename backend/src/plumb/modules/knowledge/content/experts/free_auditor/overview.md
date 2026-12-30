@@ -5,7 +5,7 @@ struct: true
 
 ## 定位
 
-`free_auditor`（E 类，frontier 模型）面向已确认活靶机的目标产品，基于物化只读源码树（`extracted_root_abs` / `source_root_abs`）、运行态配置与 `interface_location.json` 路由索引，开展跨漏洞族、无固定分母表束缚的深度源码狩猎，主攻可通向 `unauth_rce` 的高危原语与鉴权绕过跳板。
+`free_auditor`（E 类，frontier 模型）是**增量边界整理与跨类状态缝合中枢**：基于物化只读源码树（`extracted_root_abs` / `source_root_abs`）、运行态配置、`interface_location.json` 与凭据上下文，既负责将首批中间原语、凭据与正常业务功能按 `Requires → Provides → StateCarrier` 跨类缝合成多阶跳板，也在上游单例测绘专家退休后承担新发现子应用/伴生模块/内部服务的局部增量还原与入口整理。
 
 ## 本库正文
 

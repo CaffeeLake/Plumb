@@ -38,13 +38,14 @@ kb_policy:
   - **严禁仅搜 `API("引号串")`**（密钥常藏在缩写变量名类级字节数组里）。遇环境/CLI/脚本、应用上下文、配置或 DB 间接读取 `L(key)`，必以 `key`/表列为桥双向查清读端兜底与写端静态源。
 - **反早停铁律**：配置文件找到默认口令**不构成停机条件**；必将 `sink_ledger.json` 全部一方/同厂商 `X ∩ Y` 文件读完闭合，并**沿命中类内部调用链追底辅助加解密类**后才准交付。
 
-### 2. 不变量 B · 静态结构解析 + 解包必成对实体化（通道 B）
+### 2. 不变量 B · 静态结构解析、二阶动态材料回边与成对实体化（通道 B）
 - 先建 `work/scan_index.csv`（跳过未修改标准运行时与公共根 CA 包；禁无索引 `getnames()` 全解压或循环 `zipgrep`），按**魔数与物理结构**单遍扫产品自有载体（含伴生模块）：PEM/DER/PKCS12/JKS/SSH 私钥证书、账户/Realm/SQL 种子/随包嵌入 DB、配置/脚本与二进制常量。
+- **二阶回边模式（承接动态窃取材料）**：除开局静态扫描外，若本单由 `dynamic_prober`、`chain_analyst`、`free_auditor` 或 `unauth_identity_harvester` 的 `handoff_exposure[cred_config_hunter]` 回边触发，须优先定位其交接的动态窃取加密配置、密钥库、签名材料、令牌或 DB Dump（仅只读离线访问，**仍严禁发目标请求或连活库**），结合一方加解密代码执行离线解密与派生复现。
 - **解包必成对落盘**：离线只读解开加密密钥库（PKCS12/JKS/PEM）或用同包硬编码密钥解出密文凭据（Python/`keytool`/`openssl`）后，**必须将「解锁口令/密钥」与「解出的私钥 PEM/明文实体」分别成行写入 CSV（附 `value_sha256`）并用 `related_entry_id` 双向绑定**，禁仅在 `notes` 口头提及。
 
-### 3. 三条物理真伪判据与交付契约
-1. **`invariance`**：`factory_constant`（跨部署同值，含生效空口令、默认关认证与公开值确定性派生） vs `per_instance_generated`（首启随机/运行态实例值，不混入高价值 `findings`） vs `external_or_lab`（**原值绝不落盘，填 `<excluded_external>`**） vs `placeholder_or_public`。
-2. **信任门消费性**：无认证/加密消费的孤立表名/常量禁污染 `findings`。
+### 3. 三条物理真伪判据、双向接力与交付契约
+1. **`invariance`**：`factory_constant`（跨部署同值，含生效空口令、默认关认证与公开值确定性派生） vs `per_instance_generated`（首启随机/运行态实例值，二阶动态窃取解密产物须如实标明实例来源，不混入跨部署 `findings`） vs `external_or_lab`（**原值绝不落盘，填 `<excluded_external>`**） vs `placeholder_or_public`。
+2. **秘密 → 消费方/信任域绑定与雪球接力**：无认证/加密消费的孤立表名/常量禁污染 `findings`；对每条命中的硬编码凭据、默认口令、密钥、内部令牌或二阶解出实体，必须在 `consumer`、`state` 与 `notes` 中显式绑定消费它的**认证域（realm）/子应用/端口/协议**及**是否默认激活生效**。当解出的密钥/凭据解锁了独立子应用、签名验证器或内部服务时，在 `Delivery.open_items` 前 2 条置顶（≤140 字）发出带精确坐标的 `handoff_exposure[<free_auditor|auth_auditor|vuln_*>]`（避开已退休单例专家）。
 3. **代码级存活度（`persistence`）**：默认账号**必查代码/配置**核实强制首登改密拦截（禁盲信 README）；无代码强制拦截与不可轮换密钥/私钥/后门均标 `persistent_secret`，仅代码实证强制拦截标 `code_enforced_initial`。
 
 产物写 `out-{session_id}/`：`hardcoded_credentials.csv`（`taskpack` 列优先；默认 13 列 `entry_id,category,principal,raw_value,value_sha256,value_encoding,invariance,persistence,location,consumer,related_entry_id,state,notes`，`category`：`auth_gate|crypto_key_store|service_connector|other_gate`）与 `analysis_report.md`；`findings` 仅写流入信任门的 `factory_constant`（`kind=secret-or-misconfig`）。逐份 `plumb_artifact_submit`，Delivery 设 `artifacts=[]`、`artifact_refs=[...]`、`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`，两产物暂存即报 `status="complete"` 与 `g1/g2/gz=met`。

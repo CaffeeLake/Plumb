@@ -112,8 +112,12 @@ class Task12BudgetSubagentsAndStaticGapsTest(unittest.TestCase):
         self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['dynamic_prober']['max_tool_calls'], 120)
         self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['dynamic_prober']['max_lab_ops'], 80)
         self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['dynamic_prober']['max_stagnation_turns'], 8)
-        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_route_bypass']['max_tool_calls'], 200)
-        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_route_bypass']['timeout_s'], 3600.0)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_route_bypass']['max_tool_calls'], 260)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_route_bypass']['soft_timeout_s'], 4200.0)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_route_bypass']['timeout_s'], 5400.0)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_code_exec']['max_tool_calls'], 260)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_code_exec']['soft_timeout_s'], 4200.0)
+        self.assertEqual(EXPERT_ROLE_BUDGET_DEFAULTS['vuln_code_exec']['timeout_s'], 5400.0)
         self.assertEqual(DEFAULT_OTHER_EXPERT_BUDGETS['max_tool_calls'], 200)
         self.assertGreaterEqual(MAX_FINALIZATION_STAGING_CALLS, 16)
 
@@ -266,28 +270,36 @@ class Task12BudgetSubagentsAndStaticGapsTest(unittest.TestCase):
         )
         self.assertIsNotNone(req.capability_request)
         self.assertIn('subagents', req.capability_request.features.required)
-        self.assertNotIn('native_goal', req.capability_request.features.required)
-        self.assertEqual(req.max_tool_calls, 200)
-        self.assertEqual(req.timeout_s, 3600.0)
+        self.assertIn('native_goal', req.capability_request.features.required)
+        self.assertEqual(req.max_tool_calls, 260)
+        self.assertEqual(req.soft_timeout_s, 4200.0)
+        self.assertEqual(req.timeout_s, 5400.0)
 
-        # Deterministic require_capability succeeds with subagents feature!
+        # Deterministic require_capability succeeds with BOTH subagents and native_goal features!
         receipt = require_capability(
             SessionRequest(
                 task_id=task_id, session_dir=str(sess_dir), taskpack_path=str(tp_path),
                 prompt='audit', output_schema={'type': 'object'}, role='expert',
                 tool_profile='structured', capability_request=req.capability_request,
+                dynamic_tools=({
+                    'type': 'function',
+                    'name': 'plumb_session_read',
+                    'description': 'Read local session file.',
+                    'inputSchema': {'type': 'object', 'properties': {}},
+                },),
             ),
             executable='codex', model=None, provider=None, transport='app-server',
         )
         self.assertIn('subagents', receipt['features'])
+        self.assertIn('native_goal', receipt['features'])
         self.assertTrue(receipt['native_subagents'])
 
-        # candidate_requests (preflight) matches runtime contract (subagents present, native_goal absent)
+        # candidate_requests (preflight) matches runtime contract (subagents & native_goal both present)
         candidates = list(candidate_requests(kernel, self.store, wo_vrb))
         author_req = candidates[0][1]
         self.assertIsNotNone(author_req.capability_request)
         self.assertIn('subagents', author_req.capability_request.features.required)
-        self.assertNotIn('native_goal', author_req.capability_request.features.required)
+        self.assertIn('native_goal', author_req.capability_request.features.required)
 
         # (C) Safety exclusions: lab_observation_mode, exit_review_for, non-host-tool executor
         task_obs = 'task-sub-obs'

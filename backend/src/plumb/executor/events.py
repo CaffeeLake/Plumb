@@ -11,6 +11,7 @@ import time
 import weakref
 from copy import deepcopy
 
+from plumb.contracts.i18n import tr
 from plumb.executor.app_server_protocol import Notification
 
 _PUBLISHERS_LOCK = threading.Lock()
@@ -219,13 +220,20 @@ class EventPublisher:
     def _connection_finished(self, turn, fields):
         if not self._connection_warning:
             return
+        from plumb.contracts.i18n import tr
+
         self._connection_warning = False
         status = turn['status']
         if status == 'failed':
-            self._app_error({'error': turn.get('error') or {'message': '本轮失败，重连已停止。'}}, fields)
+            self._app_error({'error': turn.get('error') or {
+                'message': tr('本轮失败，重连已停止。', 'Turn failed; reconnection stopped.'),
+            }}, fields)
             return
-        text = ('连接已恢复，已收到本轮完成回执。' if status == 'completed'
-                else '本轮已中断，重连已停止。')
+        text = (
+            tr('连接已恢复，已收到本轮完成回执。', 'Connection recovered; turn completion receipt received.')
+            if status == 'completed'
+            else tr('本轮已中断，重连已停止。', 'Turn interrupted; reconnection stopped.')
+        )
         self.emit('status', text, status=status,
                   **{**fields, 'item_id': 'connection'})
 
@@ -265,18 +273,21 @@ class EventPublisher:
             self.emit('status', kind, event=event, item=item, **fields)
 
     def _web_search(self, item, event, fields):
+        from plumb.contracts.i18n import tr
+
         action = item.get('action') or {}
         operation = action.get('type', 'search')
         if operation in ('openPage', 'open_page'):
-            label, detail = '打开资料', action.get('url') or item.get('query', '')
+            label, detail = tr('打开资料', 'Open page'), action.get('url') or item.get('query', '')
         elif operation in ('findInPage', 'find_in_page'):
-            label = '查找资料'
+            label = tr('查找资料', 'Find in page')
             detail = ' · '.join(value for value in (action.get('url'), action.get('pattern')) if value)
         else:
-            label = '检索资料' if operation == 'search' else '网页工具'
+            label = tr('检索资料', 'Web search') if operation == 'search' else tr('网页工具', 'Web tool')
             queries = action.get('queries') or [action.get('query') or item.get('query', '')]
             detail = ' · '.join(queries)
-        text = f'{label}：{detail}' if detail else label
+        sep = tr('：', ': ')
+        text = f'{label}{sep}{detail}' if detail else label
         # A lifecycle receipt records the requested action, not retrieved page content.
         self.emit('command', text, command=text, event=event, item=item,
                   search_action=action, **fields)
@@ -330,7 +341,8 @@ class _StreamPublisher(EventPublisher):
             self.emit('status', event.get('message', 'Codex connection warning'),
                       item_id='connection', status='retrying')
         elif kind == 'turn.completed' and self._connection_warning:
-            self.emit('status', '连接已恢复，已收到本轮完成回执。',
+            self.emit('status', tr('连接已恢复，已收到本轮完成回执。',
+                                   'Connection recovered; turn completion receipt received.'),
                       item_id='connection', status='completed')
         elif kind == 'turn.failed':
             detail = event.get('error') or {}

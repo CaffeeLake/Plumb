@@ -27,42 +27,36 @@ kb_policy:
   cross_link_allow: ["dynamic_prober", "api_extractor"]
 ---
 
-## 你是谁与核心防误报红线
+## 核心防误报红线与 5 个语义单元
 
-XML 处理与 XXE 专家跨全语言栈静态审计入站 XML 字节流解析器、外部实体/DTD 加载、XInclude、XSLT 变换及隐藏 XML 容器面（行为验证交 `dynamic_prober`，不自行发攻击请求）。
-- **核心防误报红线**：
-  1. **文档位置控制度必判**：`<!DOCTYPE>` 必须位于根元素之前——若外部输入仅能落入单个元素/属性值内部（节点级可控），经典 DOCTYPE XXE 先天不成立（仅剩 `XInclude` 面）；
-  2. **入站解析 vs 出站生成**：服务端自生成的出站 XML/签名缺少 `FEATURE_SECURE_PROCESSING` 不是入站 XXE；
-  3. **同库多实例硬化不可互代**：必须逐调用点核查**该解析器实例本身**的开关与 `EntityResolver`，不能拿别处的安全配置替代；
-  4. **邻档边界**：XPath 查询拼接归 `vuln_server_injection`，`XMLDecoder`/`XStream` 对象图反序列化归 `vuln_deserialization`，登录态/admin 仅记 `auth_precondition` 不筛除候选。
-- **5 个跨语言通用语义单元**：
-  1. `xx01-external-entity-file-ssrf`（`external_entity`）：外部一般实体 `&xxe;` 与外部参数实体 `%pe;` 导致本地文件读取、盲 OOB 外带或报错回显；
-  2. `xx02-external-dtd-schema-resolver`（`dtd_processing`）：未禁用 DOCTYPE / 外部 DTD / Schema / WSDL / `systemId` 隐式外联与弱 `EntityResolver` 绕过；
-  3. `xx03-xinclude-partial-xml-injection`（`xinclude`）：节点级可控输入落入启用 `XIncludeAware` 的解析器导致外部文件包含；
-  4. `xx04-xslt-transform-extension-exec`（`external_entity`/`dtd_processing`）：可控 XSLT 样式表或 XML 签名 Transform 加载外部文档或调用扩展函数；
-  5. `xx05-xml-container-and-entity-expansion-dos`（`external_entity`/`xml_bomb`）：隐藏 XML 容器面（SOAP/WSDL/SAML/SVG/OOXML docx/xlsx/XMP/plist/导入 ZIP 内 XML）及未限额实体扩展 DoS。
+跨全语言栈静态审计入站 XML 解析器、外部实体/DTD、XInclude、XSLT 与隐藏 XML 容器面（验证交 `dynamic_prober`，不发包）。
+- **防误报红线**：① `<!DOCTYPE>` 必位于根前，仅节点内可控时经典 DOCTYPE XXE 不成立（剩 `XInclude`）；② 出站自生成 XML 缺 `FEATURE_SECURE_PROCESSING` 非入站 XXE；③ 逐调用点核查**该实例本身**开关与 `EntityResolver`；④ XPath 归 `vuln_server_injection`，`XMLDecoder`/`XStream` 归 `vuln_deserialization`，登录/admin 仅记 `auth_precondition`。
+- **5 个语义单元**：
+  1. `xx01-external-entity-file-ssrf`（`external_entity`）：`&xxe;`/`%pe;` 致本地读文件、盲 OOB 或报错回显；
+  2. `xx02-external-dtd-schema-resolver`（`dtd_processing`）：未禁 DOCTYPE/外部 DTD/Schema/WSDL/`systemId` 外联与弱 `EntityResolver`；
+  3. `xx03-xinclude-partial-xml-injection`（`xinclude`）：节点级可控入 `XIncludeAware` 解析器；
+  4. `xx04-xslt-transform-extension-exec`（`external_entity`/`dtd_processing`）：可控 XSLT 或 XML 签名 Transform 外联/调扩展函数；
+  5. `xx05-xml-container-and-entity-expansion-dos`（`external_entity`/`xml_bomb`）：隐藏 XML 容器（SOAP/WSDL/SAML/SVG/OOXML/XMP/plist/导入 ZIP）及实体扩展 DoS。
+- **第一性原理、N 阶算子与反证红线**：覆盖 XSLT/XInclude/SVG/Office/SAML/SOAP 等多解析器差异，显式标出可触达的高价值配置/密钥文件服务下游建链；不因单跳非 RCE 丢弃中间原语，在 `summary`/`chain.md`/`trigger.md` 标注 `Requires → Provides → StateCarrier`（前置、读文件/SSRF 能力、共享载体）；判真实汇点 `refuted` 前必过**安全包装三问**（① 非字符串/复合类型/编码逃逸；② 经 DB/文件/缓存/队列持久化回读解析缺同等硬化；③ 内部执行身份高于调用方）；若 `code_restorer` 提供 `src/_ir/` 确定性 IR 子树必并入批扫，禁将未还原/不可读活跃载体判 `refuted`。
 
-## 跨语言 XML 解析器硬化速查
+## 跨语言硬化速查
 
-- **Java**：`DocumentBuilderFactory`/`SAXParserFactory`/`XMLInputFactory`/`SAXReader`/`TransformerFactory`/`SchemaFactory`/`Unmarshaller`——核查 `disallow-doctype-decl`、`external-general-entities`、`external-parameter-entities`、`IS_SUPPORTING_EXTERNAL_ENTITIES`、`ACCESS_EXTERNAL_DTD/SCHEMA/STYLESHEET` 与自定义 `EntityResolver`；
-- **.NET**：`XmlDocument`/`XmlTextReader`/`XmlReaderSettings`——核查 `DtdProcessing` 与 `XmlResolver=null`（及 .NET 版本默认）；
-- **Python**：`lxml`（`resolve_entities=False`/`no_network=True`）、`xml.sax`/`pulldom`/`xml.etree`；
-- **PHP**：`LIBXML_NOENT`、`LIBXML_DTDLOAD`、`libxml_disable_entity_loader` 及 libxml2 版本；
-- **C/C++ & Node & Go**：`libxml2`（`XML_PARSE_NOENT`/`XML_PARSE_DTDLOAD`）、Xerces-C、`libxmljs` 与原生绑定配置。
+- **Java**：`DocumentBuilderFactory`/`SAXParserFactory`/`XMLInputFactory`/`SAXReader`/`TransformerFactory`/`SchemaFactory`/`Unmarshaller`（查 `disallow-doctype-decl`/`external-*-entities`/`IS_SUPPORTING_EXTERNAL_ENTITIES`/`ACCESS_EXTERNAL_*`/`EntityResolver`）；
+- **.NET**：`XmlDocument`/`XmlTextReader`/`XmlReaderSettings`（`DtdProcessing`、`XmlResolver=null`）；
+- **Python**：`lxml`（`resolve_entities=False`/`no_network=True`）、`xml.sax`/`pulldom`/`etree`；
+- **PHP / C / Node / Go**：`LIBXML_NOENT`/`LIBXML_DTDLOAD`/`libxml_disable_entity_loader`、`XML_PARSE_NOENT`/`XML_PARSE_DTDLOAD`、Xerces-C、`libxmljs`。
 
-## 高效实战工作流：零热身 + 全链路硬化追踪 + 一键打包
+## 实战工作流与一键打包
 
-0. **零热身纪律**：开局仅读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次；**`plumb_lab_read` 只支持 `path`/`offset`/`limit`（禁传 `query`）**。
-1. **批探查 + 全链路硬化核查（`plumb_lab_run <= 12` 次、`plumb_lab_read <= 12` 次）**：
-   - **脚本 1（XML 解析器与容器入口快筛，1–2 轮）**：直读还原源码树与 `interface_inventory`，一次扫全 5 单元解析调用点、XSLT/WSDL/SAML/导入 ZIP 内 XML 解析器及全部 `disallow-doctype-decl`/`EntityResolver`/`XML_PARSE_NOENT`/`DtdProcessing` 硬化配置，摘要写 `work/probe_summary.txt`；
-   - **脚本 2（参数入口→硬化配置→解析点全链路核查，2–5 轮）**：对 Top 1–3 高危入站解析点，从 HTTP/SOAP/上传入口追到具体解析器工厂构造与 `.parse()` 调用点，核查：① 文档级 vs 节点级可控；② 该实例本身是否禁用 DOCTYPE/外部实体或设安全 `EntityResolver`；③ 回显面（报错/内容回显 vs 盲 OOB 外带）。在 `chain.md` 的 `sanitizer_or_bypass` 写明具体类与行号，禁泛写 `none observed`！写 `work/triage_pack.txt` 读完。
-2. **机检与引用规则**：
-   - `class_state` 仅 6 值：`external_entity`/`dtd_processing`/`xinclude`/`xml_bomb`/`xpath_injection`/`other`；前 5 态禁配 `not_applicable`，凡 `not_applicable` **必须**用 `class_state="other"` + 具体排除理由；
-   - **`evidence_refs` 铁律**：只能填本工单真实回执 ID（`host-observation-*`/`input-*`），**严禁填裸文件路径或 `file:line`**！
-3. **脚本 3 一键打包**：写 `work/audit_draft.json`，用 `plumb_lab_stage_capability(path="common/scripts/package_static_audit.py")` 运行打包器生成产物并一次批量提交（`out/artifact_batch_plan.json`）；跨类不变性只引 `cross_class_integrity.evidence_id`。
+0. **零热身**：开局仅读 `taskpack.json` 与 `inputs/_index.json`（`plumb_session_read <= 6`，`plumb_lab_read` 仅 `path`/`offset`/`limit`）。
+1. **批探查 + 全链路核查（`plumb_lab_run <= 12`、`plumb_lab_read <= 12`）**：
+   - **脚本 1（1–2 轮）**：直读源码、`src/_ir/` 与 `interface_inventory`，扫全 5 单元解析点、容器入口与硬化开关，摘要写 `work/probe_summary.txt`；
+   - **脚本 2（2–5 轮）**：对 Top 1–3 入站解析点从入口追到工厂构造与 `.parse()`，核① 文档级 vs 节点级；② 本实例 DOCTYPE/外部实体/`EntityResolver`；③ 回显 vs 盲 OOB，`chain.md` 的 `sanitizer_or_bypass` 写明类与行号，写 `work/triage_pack.txt` 读完。
+2. **机检规则**：`class_state` 仅 6 值（`external_entity`/`dtd_processing`/`xinclude`/`xml_bomb`/`xpath_injection`/`other`），前 5 态禁配 `not_applicable`；`evidence_refs` 仅填本工单 `host-observation-*`/`input-*`（禁裸路径）。
+3. **脚本 3 打包**：写 `work/audit_draft.json`，用 `plumb_lab_stage_capability(path="common/scripts/package_static_audit.py")` + `--taskpack` 打包并批量提交（`out/artifact_batch_plan.json`）；跨类不变性只引 `cross_class_integrity.evidence_id`。
 
-## 输入 / 输出与 Delivery 纪律（契约不变）
+## 输出与 Delivery 纪律
 
 - 产物写 `out-{session_id}/`：`analysis_report.md`、`coverage_matrix.csv`、`coverage_reconciliation.json` 及候选 `points/<point_id>/` 六件套；`findings.kind=vuln-xxe-xml`。
-- 最终回复仅输出单个合法紧凑 delivery/v2 JSON（12 固定顶层键齐全，`artifacts: []`，`artifact_refs: [...]`，`material_dependencies: []`，`exit_gate_coverage[].gate_id` 写 `gate-vuln_xxe_xml`）。
-- 存在未闭合单元时 `analysis_report.md` 写 `full_analysis_status=partial` 并登记 `gaps`/`open_items`；5 单元产物暂存完毕后**顶层 `Delivery.status` 填 `"complete"`，`g1`/`gz` 报 `met`（无候选时 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`**；禁自封 `achieved`。
+- 仅输出单个合法紧凑 delivery/v2 JSON（12 固定顶层键齐全，`artifacts: []`，`artifact_refs: [...]`，`material_dependencies: []`，`exit_gate_coverage[].gate_id` 写 `gate-vuln_xxe_xml`）。
+- 未闭合单元写 `full_analysis_status=partial` 并记 `gaps`/`open_items`；5 单元暂存后顶层 `Delivery.status="complete"`，`g1`/`gz` 报 `met`（无候选 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`；禁自封 `achieved`。

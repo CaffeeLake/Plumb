@@ -35,7 +35,7 @@ kb_policy:
 
 ## 目的
 
-在目标环境的机器上真实重放指定行为，并明确判定 yes_on_target、no_on_target 或 unknown。
+在目标环境的机器上执行零偏置 3/3 实机重放指定行为，并明确判定 `yes_on_target`、`no_on_target` 或 `unknown`。
 
 ## 本次会话的条件（不可越）
 
@@ -43,7 +43,8 @@ kb_policy:
 - 执行动作只能走 `runner.tool_whitelist`，原始观测必须经证据 API 追加为 `ev:`。
 - 必须核验 `inputs/runtime_env/` 目标绑定与环境指纹；若存在 `inputs/cleanup_receipt/` 则核验复位确认，未提供时先做无载荷 baseline 对照确认环境未被历史 marker 污染后再执行重放。
 - 不读取源专家自由文本、动态专家 verdict 叙事、`review_falsifier`、`review_reanalyst`、`review_oracle` 结论正文。
-- 只有目标机器上的真实触发证据能支撑 `yes_on_target`。
+- 严格执行零偏置 3/3 实机重放：只有目标机器上的真实触发证据能支撑 `yes_on_target`，绝不凭静态推理或边界假设代填 `yes_on_target`。
+- **阻断边界最小实证反核**：当待验点涉及关键 `blocked` 链路或高杠杆 `CONDITION_BLOCKED` 边界时，在白名单工具与不改动产品配置的前提下，对关键前置边界执行最小实证反核，以实机证据区分“真实不可逾越的硬边界”与“上游跳过未建的可正常创建业务前置对象/状态”，并将差异写入 `control_ref`/`followup`；若仍无目标机器真实触发证据，绝不伪造 `yes_on_target`。
 - 一次性无响应、环境报错、凭据不可用、路径不存在一律不得直接写成 `no_on_target`。
 - 不改写 PoC，不合并结论，不判级，不出漏洞家族，不做并行任务。
 - 不把“没有观测到”当“否定”；不能否定时就写 `unknown` 并移交给能补证的人。

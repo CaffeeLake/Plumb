@@ -52,26 +52,30 @@ validity: {as_of: "2026-10-26", review_by: "2027-04-26", target_range: "已验 v
 
 只收三类来源，缺任一类先判 `partial`：
 
-- `validated_vulnerability_registry`：`verdict=exists` 的后端可利用漏洞，含逐点 `exploit.md`、`runlog.json`、`ev:` 证据。
+- `validated_vulnerability_registry`：`verdict=exists` 的后端可利用漏洞（及 `dynamic_verification_result.json` 中的 `repro_script_path`、`exploitation_conditions`、`ev:` 证据）。
 - `chain_analyst`：完整链、缺口链、`chain.json`、每步脚本与协作请求。
 - 认证与接口上下文：`auth_auditor`、`api_extractor`、`arch_analyst`、`cred_config_hunter` 的相关行与证据。
 
 禁止直接读取未验静态 candidate、未验漏洞或别的进程私有推理。
 
-### 2. 身份边界分解
+### 2. 服务端验证器反向求逆与身份边界分解
 
-把每个已验漏洞映射为:
+开局先列出目标全部**服务端身份验证器**（Session、持久令牌、API Key、SSO/SAML、内部代理签名、独立子应用登录），对每个验证器反向检查三类求逆路径（读原语泄露 / 已验加密或随机性缺陷求逆 / 已验路由或域解析绕过），并将每个已验漏洞映射为：
 
 ```text
 unauth_entry -> identity_material_creation -> identity_signature_or_storage -> runtime_acceptance
 ```
 
 - `unauth_entry`：无需登录即可触达目标服务。
-- `identity_material_creation`：通过已验漏洞产生 token、session、cookie、序列化身份对象或等效身份材料。
-- `identity_signature_or_storage`：材料进入目标原生的签名或存储链路。
+- `identity_material_creation`：通过已验漏洞产生或获取 token、session、cookie、序列化身份对象或等效身份材料。
+- `identity_signature_or_storage`：材料进入目标原生的签名、验证或存储链路。
 - `runtime_acceptance`：目标服务用这个身份响应一个需要身份的请求，且该响应可由受控用户验证。
 
-缺任一位只能记 `gap` 并写明可补位的专家。任何“只需看起来像 token”的推论不算身份。
+- 缺任一位只能记 `gap` 并写明可补位的未退休专家（如发现验证器存在潜在数学/协议突破口但上游缺 `DYNAMIC_EXISTS` 原语，禁越界自测未验静态点，也**禁在无新增已验原语时重复探测同一已证伪匿名 Cookie 路径**）。任何“只需看起来像 token”的推论不算身份。
+- **部分身份增量沉淀（Intermediate Identity Preservation）**：当实测虽未取得目标主站完整管理员会话、但已获真实服务端证据支撑的**部分身份增量**（独立子应用/管理面会话、内部服务静态 Token 或信任头、离线/运行态泄漏的签名或加密密钥材料、可复用的跨用户低权会话）时，严禁弃置：
+  1. 状态按契约诚实填 `partial`（不虚标 `achieved`/`confirmed`，不触发假的 `auth_ready`）；
+  2. 在 `analysis_report.md` 第 6/7 节与 `evidence.json` 记录 `partial_identity_increments`（材料类型、来源 `ev:`、实测可接受的 `trust_domain`/端口/协议/角色范围及剩余缺口）；
+  3. 在 `Delivery.open_items` 前 2 条置顶（≤140 字）发出带精确坐标的 `handoff_exposure[<expert_id>]`（需离线密钥/密文解析→`cred_config_hunter`；需围绕新子应用/低权角色缝合高危汇点→`free_auditor` 或目标 `vuln_*`；需基于新身份继续 N 跳组合→`chain_analyst`），避开已退休单例专家。
 
 ### 3. 链路选择
 

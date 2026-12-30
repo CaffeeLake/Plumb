@@ -192,7 +192,8 @@ class HostTools:
             paths = (target['path'],) if target and target['path'] else ()
             self.lab.authorize(task_id, node_id=node['node_id'], allow_setup=node['allow_setup'],
                                remote_paths=paths)
-        grant = {'task_id': task_id, 'node': node, 'services': list(services),
+        grant = {'task_id': task_id, 'node': node, 'local_session_tools': node is None,
+                 'services': list(services),
                  'tool_result_projection': 'structured_read_v1',
                  'network_access': True, 'documentation_search': True,
                  'captcha_allowed_origins': self.config.research.get('captcha_allowed_origins', [])}
@@ -242,6 +243,15 @@ class HostTools:
         prompt += LOCAL_READING_INSTRUCTIONS
         if grant.get('node'):
             prompt += self._lab_instructions(request)
+        elif grant.get('local_session_tools'):
+            session_root = Path(request.session_dir).resolve()
+            prompt += (
+                f'\nYour private local runtime directory is {session_root}. '
+                'plumb_lab_run commands default to its work/ directory; read authorized local product '
+                'material via plumb_session_read or explicit authorized cwd. Write generated deliverables '
+                'to PLUMB_SESSION_OUT, scratch files to PLUMB_SESSION_WORK, and temporary files to TMPDIR. '
+                'Stage knowledge scripts via plumb_lab_stage_capability before executing them.\n'
+            )
         if (grant.get('deployment_policy') or {}).get('version') in (2, 3):
             prompt += ('For read-only checks (tool availability, listening ports, container/process '
                        'status, disk space, authorized archive inspection, and batch Python scanning), '
@@ -327,8 +337,11 @@ class HostTools:
 
                 spec = inline_artifact_spec(spec)
             specs.append(spec)
-            if (work.artifact_contract.get('static_audit')
-                    and not grant.get('lab_observation') and not limited_report):
+            is_static_batch_work = bool(
+                work.artifact_contract.get('static_audit')
+                or work.artifact_contract.get('port_static_coverage_policy')
+            )
+            if is_static_batch_work and not grant.get('lab_observation') and not limited_report:
                 specs.append(artifact_batch_submit_spec())
         return tuple(specs)
 
@@ -460,6 +473,10 @@ class HostTools:
 
             def receive(source):
                 if not grant.get('node'):
+                    from plumb.service.local_session_lab import is_local_session_grant, local_receive_artifact
+
+                    if is_local_session_grant(grant):
+                        return local_receive_artifact(self, request, source, cancelled=request.is_cancelled)
                     raise ToolArgumentError('This task has no authorized lab node for file submission.', field='source')
                 return self.lab.receive_artifact(request.task_id, source, context=self._owner(request),
                                                  cancelled=request.is_cancelled)
@@ -733,6 +750,9 @@ class HostTools:
             # can neither invalidate material nor hold another consumer.
             return generation
         if name not in ('plumb_lab_run', 'plumb_lab_prepare', 'plumb_lab_upload'):
+            return generation
+        cur_grant = grant_for(self.store, request.task_id) or {}
+        if not cur_grant.get('node'):
             return generation
         work = self._work(request)
         from plumb.kernel.effective_tags import ENVIRONMENT_CHANGING_EXPERTS
@@ -1044,8 +1064,9 @@ class HostTools:
                                 'the minimum window required to start a new plumb_lab_run command.'
                             ),
                             'instruction': (
-                                'Stop starting new lab commands now; stage any finished outputs in '
-                                'PLUMB_SESSION_OUT via plumb_artifact_submit and emit your final Delivery JSON.'
+                                'Stop starting new exploration commands now; finish this turn so '
+                                'pre-finalization packaging or artifact staging can package and '
+                                'submit outputs under PLUMB_SESSION_OUT.'
                             ),
                             'cleanup_confirmed': True,
                             'simulation': True,
@@ -1074,7 +1095,25 @@ class HostTools:
                     return False
 
                 run_callbacks['cancelled'] = _budget_aware_cancelled
-            if effect is not None:
+            cur_grant = grant_for(self.store, task_id) or {}
+            if not cur_grant.get('node'):
+                from plumb.service.local_session_lab import is_local_session_grant, local_lab_run
+
+                if is_local_session_grant(cur_grant):
+                    exec_timeout = run_args.pop('execution_timeout_s', DEFAULT_LAB_EXECUTION_TIMEOUT_SECONDS)
+                    run_result = local_lab_run(
+                        self,
+                        request,
+                        run_args,
+                        cancelled=run_callbacks.get('cancelled'),
+                        on_output=run_callbacks.get('on_output'),
+                        execution_timeout_s=exec_timeout,
+                    )
+                elif effect is not None:
+                    run_result = self.lab.run(task_id, **run_args, **run_callbacks, effect=effect)
+                else:
+                    run_result = self.lab.run(task_id, **run_args, **run_callbacks)
+            elif effect is not None:
                 run_result = self.lab.run(task_id, **run_args, **run_callbacks, effect=effect)
             else:
                 run_result = self.lab.run(task_id, **run_args, **run_callbacks)

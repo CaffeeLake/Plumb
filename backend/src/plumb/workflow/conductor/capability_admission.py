@@ -29,10 +29,16 @@ def _author_tools(grant):
 def _task_author(kernel, task, grant, base):
     author = base
     if kernel._host_tools is not None:
+        local_only = bool(
+            not grant.get('node')
+            and not grant.get('lab_observation')
+            and grant.get('local_session_tools')
+        )
         author = compatible_host_request(base, replace(base,
             dynamic_tools=_author_tools(grant),
             documentation_search=bool(grant.get('documentation_search'))),
-            supports_host_tools=getattr(kernel._executor, 'supports_host_tools', False))
+            supports_host_tools=getattr(kernel._executor, 'supports_host_tools', False),
+            local_session_only=local_only)
     if task.goal_criteria:
         author = replace(author, capability_request=CapabilityRequest(transport='app-server',
             features=FeatureSet(required=('native_goal',), parameters=(

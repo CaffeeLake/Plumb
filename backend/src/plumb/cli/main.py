@@ -278,7 +278,14 @@ def _debug_expert(service, args):
         read_roots=tuple(args.read_root), from_task=args.from_task, from_expert=args.from_expert,
         assigned_baselines=tuple(args.assigned_baseline), delivery_repair=args.delivery_repair,
     )
-    return service.run_debug_expert(started['task_id'])
+    try:
+        return service.run_debug_expert(started['task_id'])
+    except KeyboardInterrupt:
+        try:
+            service.pause(started['task_id'], source='cli_interrupt')
+        except Exception:
+            pass
+        raise
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -333,7 +340,7 @@ def _build_parser() -> argparse.ArgumentParser:
                        help='Authorize only the supplied deployment and probe contract.')
 
     _add_registry_parser(sub)
-    _add_debug_parser(sub)
+    _add_debug_parser(sub, common=common)
 
     # Seven commands take just a task id; inject-note also takes the note text.
     for name in ('run', 'status', 'plan', 'approve', 'reject', 'stop', 'report'):
@@ -354,7 +361,7 @@ def _build_parser() -> argparse.ArgumentParser:
     note = sub.add_parser('inject-note')
     note.add_argument('task_id')
     note.add_argument('note')
-    add_research_parsers(sub)
+    add_research_parsers(sub, common=common)
     add_workspace_parsers(sub)
     _add_executor_parser(sub, workspace_common=workspace_common)
     add_knowledge_supply_parser(sub)
@@ -393,7 +400,7 @@ def _add_executor_parser(sub, *, workspace_common=None):
         help='Explicit executor self-check; does not start a research task.',
     )
     commands = executor.add_subparsers(dest='executor_action', required=True)
-    add_goal_probe_parsers(commands)
+    add_goal_probe_parsers(commands, workspace_common=workspace_common)
     check = commands.add_parser(
         'check',
         parents=parent_list,
@@ -408,8 +415,10 @@ def _add_executor_parser(sub, *, workspace_common=None):
     add_probe_arguments(status, all_profiles=True, output=False)
 
 
-def _add_debug_parser(sub):
-    debug = sub.add_parser('debug-expert', help='Run one selected expert without the Conductor.')
+def _add_debug_parser(sub, *, common=None):
+    parent_list = [common] if common is not None else []
+    debug = sub.add_parser('debug-expert', parents=parent_list,
+                           help='Run one selected expert without the Conductor.')
     debug.add_argument('--expert', required=True, help='Mounted expert id, for example deployment_engineer.')
     debug.add_argument('--prompt', required=True, help='One explicit expert instruction.')
     debug.add_argument('--scope', required=True, help='Authorized target scope (the contract).')
@@ -421,7 +430,8 @@ def _add_debug_parser(sub):
                       help='Restrict the static-audit denominator to a materials identity; repeat allowed.')
     debug.add_argument('--delivery-repair', action='store_true',
                        help='Accept only the bounded r1-r3 delivery-repair contract.')
-    debug.add_argument('--transport', choices=('exec', 'app-server'), default='exec',
+    debug.add_argument('--transport', dest='executor_transport', choices=('exec', 'app-server'),
+                       default=argparse.SUPPRESS,
                        help='Codex transport for this invocation.')
 
 
@@ -436,17 +446,23 @@ def _default_service_factory(args):
     if not raw_ws and not os.environ.get('PLUMB_WORKSPACE') and (Path.cwd() / '.plumb' / DB_FILENAME).is_file():
         raw_ws = str(Path.cwd() / '.plumb')
     workspace = resolve_workspace(raw_ws)
-    transport_name = getattr(args, 'executor_transport', None) or getattr(args, 'transport', 'exec')
-    runtime_config, transport = configure_runtime(workspace, transport_name)
+    explicit_transport = getattr(args, 'executor_transport', None) or getattr(args, 'transport', None)
+    runtime_config, transport = configure_runtime(
+        workspace,
+        explicit_transport or 'app-server',
+        explicit_transport=explicit_transport,
+    )
     product_id = getattr(args, 'product', None) or os.environ.get(PRODUCT_ENV) or (
-        'default' if (workspace / DB_FILENAME).is_file() else None
+        'default'
+        if ((workspace / DB_FILENAME).is_file() or getattr(args, 'command', None) == 'debug-expert')
+        else None
     )
     if not product_id:
         raise ValueError(f'Set --product or ${PRODUCT_ENV}.')
     return build_service(
         db_path=workspace / DB_FILENAME,
         evidence_root=workspace / EVIDENCE_DIRNAME,
-        executor=configured_executor(default=transport),
+        executor=configured_executor(default=transport, transport=explicit_transport),
         product_id=product_id,
         mount=_workspace_mount(workspace),
         runtime_config=runtime_config,

@@ -31,9 +31,10 @@ validity: {as_of: "2026-12-22", review_by: "2027-06-22"}
    - 在全部一方/同厂商/伴生源码中提取同时满足 **X（静态不可变字节/字符/数值数组或字面量）∩ Y（密码学/哈希/编码原语、自实现加解密/混淆变换、身份认证或配置口令加解密）** 的零截断文件清单落盘 `$PLUMB_SESSION_WORK/sink_ledger.json`；
    - 严禁仅搜 `API("引号串")`；遇环境变量/启动脚本、应用上下文、配置或 DB 表/嵌入 DB 间接读取，必须以 `key`/表列为桥双向查清读端兜底与写端静态源；
    - **找到配置文件明文口令不构成停机条件**，必须将 `sink_ledger.json` 全部一方/同厂商 `X ∩ Y` 文件逐一读完闭合。
-3. **通道 B（物理结构解析 + 解包必成对实体化）**：
+3. **通道 B（物理结构解析 + 二阶动态材料回边 + 成对实体化）**：
    - 按魔数与结构扫 PEM/DER/PKCS12/JKS/SSH key、Realm/SQL/嵌入 DB、配置与二进制常量；
-   - 凡离线只读解开加密密钥库或密文凭据，必须将「解锁口令/密钥」与「解出的私钥/明文实体」**分别成行写入 CSV 并以 `related_entry_id` 双向绑定**。
+   - **二阶回边解包**：承接 `dynamic_prober`/`chain_analyst`/`free_auditor`/`unauth_identity_harvester` 经 `handoff_exposure[cred_config_hunter]` 移交的动态窃取加密配置、密钥库、签名材料或 DB Dump，结合一方加解密源码做只读离线解密（不发请求、不连活库）；
+   - 凡离线只读解开加密密钥库或密文凭据，必须将「解锁口令/密钥」与「解出的私钥/明文实体」**分别成行写入 CSV 并以 `related_entry_id` 双向绑定**，在 `consumer`/`notes` 显式绑定目标**认证域/子应用/端口/协议**，若解锁新信任域则在 `open_items` 置顶写带精确坐标的 `handoff_exposure[<free_auditor|auth_auditor|vuln_*>]`。
 
 ### 2. 输出契约
 - `out-{session_id}/hardcoded_credentials.csv`（`taskpack` 指定列优先；默认 13 列）：`entry_id,category,principal,raw_value,value_sha256,value_encoding,invariance,persistence,location,consumer,related_entry_id,state,notes`（`category`：`auth_gate|crypto_key_store|service_connector|other_gate`）。

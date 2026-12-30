@@ -658,6 +658,30 @@ def confirm_recovery_cleanup(store, session):
             {**loaded_fail[0], 'recovery_cleanup_confirmed': True},
             loaded_fail[1],
         )
+    if getattr(session, 'agent_id', None) and getattr(session, 'work_order_id', None):
+        from plumb.kernel.agents import AGENTS
+
+        loaded_agent = store._repo.load(AGENTS, session.agent_id)
+        if isinstance(loaded_agent, tuple) and len(loaded_agent) == 2 and isinstance(loaded_agent[0], dict):
+            agent_doc, agent_rev = loaded_agent
+            native_goals = dict(agent_doc.get('native_goals') or {})
+            saved_goal = native_goals.get(session.work_order_id)
+            if (
+                isinstance(saved_goal, dict)
+                and saved_goal.get('source_session_id') == session.session_id
+                and (
+                    (saved_goal.get('cleanup_confirmed') is not True and saved_goal.get('recovery_cleanup_confirmed') is not True)
+                    or saved_goal.get('action') == 'running'
+                )
+            ):
+                # Strictly preserve historical cleanup_confirmed (never fabricating True) while
+                # retiring any unconfirmed/running goal entry with recovery_cleanup_confirmed=True.
+                native_goals[session.work_order_id] = {
+                    **saved_goal,
+                    'action': 'cleared',
+                    'recovery_cleanup_confirmed': True,
+                }
+                store._repo.save(AGENTS, session.agent_id, {**agent_doc, 'native_goals': native_goals}, agent_rev)
     work = store.load_work_order(session.work_order_id)
     work = work.record if work else None
     state = retry_state(store, session.task_id, work)

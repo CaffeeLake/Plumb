@@ -18,12 +18,13 @@ RECEIPT_VERSION = 2
 RECEIPT_NAME = 'executor-native-goal.json'
 
 
-def add_goal_probe_parsers(commands):
+def add_goal_probe_parsers(commands, *, workspace_common=None):
+    parent_list = [workspace_common] if workspace_common is not None else []
     descriptions = {'goal-probe': 'Observe isolated native goal behavior without research.',
                     'goal-status': 'Read native goal observations without execution.',
                     'goal-check': 'Verify the production native goal adapter using an isolated fixture.'}
     for name, description in descriptions.items():
-        parser = commands.add_parser(name, help=description)
+        parser = commands.add_parser(name, parents=parent_list, help=description)
         parser.add_argument('--executable', help='Override the configured Codex binary for this probe.')
         parser.add_argument('--model', help='Override the configured model for this probe.')
         if name != 'goal-check':
@@ -56,8 +57,11 @@ def _positive_seconds(value):
 
 
 def _configured_options(args):
+    explicit_transport = getattr(args, 'transport', None) or getattr(args, 'executor_transport', None)
+    if explicit_transport == 'exec':
+        raise ValueError('Native goal probes require --transport app-server.')
     options = configured_probe_options(SimpleNamespace(
-        workspace=args.workspace, transport='app-server', executable=args.executable,
+        workspace=getattr(args, 'workspace', None), transport='app-server', executable=args.executable,
         model=args.model, profile='structured', dynamic_tools=None,
         documentation_search=False, subagents=False,
         no_network_access=bool(getattr(args, 'no_network_access', False)),

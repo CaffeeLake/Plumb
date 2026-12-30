@@ -32,67 +32,34 @@ evidence_required:
 
 ## 概述
 
-适用:本档(`vuln_server_injection`,E 类,`本地可写`)清点**服务端「其他」注入**——注入面=「值→宿主解析/查询/格式语法 meta 边界」(母本 config-injection §0.2「值变指令」),**非 SQL、非命令、非反序列化**;判真实基线覆盖、sink→source 反向链、注入字符集(g1)、值变指令回溯、交验设计。不适用(详 §1):SQL/NoSQL→`vuln_sqli`、命令/代码执行→`vuln_code_exec`、反序列化/原型污染→`vuln_deserialization`·`vuln_object_injection`、XML→`vuln_xxe_xml`、走私/双端解析→`vuln_http_protocol`。
+适用：`vuln_server_injection`（E 类，`semantic_unit` 专家）清点**服务端「值变指令」配置与非 SQL/非 OS 解释器注入**；交付 7 语义单元覆盖矩阵、sink→source `reverse_trace`、字符集分析与交验规格。不适用：SQL/NoSQL→`vuln_sqli`、OS 命令与 SSTI/EL 执行→`vuln_code_exec`、反序列化/原型污染→`vuln_deserialization`/`vuln_object_injection`、XML→`vuln_xxe_xml`、HTTP 走私→`vuln_http_protocol`。
 
 ## 下一跳
 
-- [适用性矩阵](../techniques/applicability_matrix.md) —— 选招/证伪/取 payload 与字符集值域。
-- [已记录的误判](../pitfalls/known_misjudgments.md) —— 交付前自查误判信号。
-- [书架地图](../overview.md) —— 看已落地格子。
-- [阅读协议](../common/discipline/reading_protocol.md) —— 读法与申报口径,起草区豁免。
+- [适用性矩阵](../techniques/applicability_matrix.md) | [已知误判](../pitfalls/known_misjudgments.md) | [书架地图](../overview.md) | [阅读协议](../common/discipline/reading_protocol.md)
 
 ## 正文
 
-`[K]` ＝ kernel/wrapper 才有权:派单与输入装配、门禁判定、rework 与终态、冲突台账标记(仲裁交 `conductor` 按 cat§3.2)、熔断**执行**(权在 `ops_fleet_engineer`,cat§4:190)。
-`[本]` ＝ 本档唯一动作形态:只读观测 + 写 evidence/delivery 字段;禁止执行、禁止发请求、禁止自行重放、禁止解包写盘、禁止跑还原或反编译工具、禁止写 KB、禁止自记终态、禁止下跨类裁决。
+`[K]`（kernel/wrapper）：派单、门禁、rework、冲突标记（`conductor` 仲裁）与熔断执行（`ops_fleet_engineer`）。`[本]`：只读观测 + 写 evidence/delivery；禁发包/重放/写 KB/自记 `achieved`/跨类裁决。
 
-### 1. 定档判据(越界=交付无效)
+### 1. 定档判据与语义单元
+凡「值跨宿主语法 meta 边界」且非 SQL/OS 命令/反序列化线格式归本档（根因=「值变指令」，writer 当字面、parser 当 meta）。7 冻结语义单元（`si01..si07`，对应原八族清点面）：`si01` 环境变量/运行时、`si02` 服务端配置文件指令、`si03` 客户端连接串/DSN/CLI 选项、`si04` JNDI 查找、`si05` LDAP Filter/DN、`si06` XPath/XQuery、`si07` CRLF/HTTP 头/SMTP/高危日志消费者。纯 SSTI/SpEL/OGNL/EL 执行归 `vuln_code_exec`（同位置多类双类申报，见 §7）。
 
-凡「一个**值**跨过宿主语法 meta 边界」、宿主**非** SQL/OS 命令/反序列化线格式者归本档。primitive=母本 config §0.2「**值变指令**」(writer 当字面·parser 当 meta,annex §1)。
-**八族(覆盖矩阵行,格子清单)**:①LDAP 查询 ②XPath 查询 ③SMTP·邮件头 ④CRLF·HTTP 头·响应拆分 ⑤日志伪造 ⑥配置格式(env/prop/yaml/INI/DSL) ⑦JNDI-lookup 串 ⑧模板·表达式(SSTI/SpEL/OGNL/EL)。
-**归邻档(逐条,出处 annex §0)**:SQL/NoSQL(含 `$where`)→`vuln_sqli`(**LDAP/XPath/`$where` 三处交界正源=其规程篇 §8**;taxonomy §D 同表 -> SQLi 禁止清点、归本档);命令/代码执行→`vuln_code_exec`(入口「字符串进解释器」-> **⑧ SSTI/EL/JNDI 达成 exec 属它**,本档只清点位置+字符集、**双类申报**§7);原型污染/绑定→`vuln_object_injection`;线格式反序列化→`vuln_deserialization`;XML tag-breakout→`vuln_xxe_xml`;走私/双端解析/路由→`vuln_http_protocol`;开放重定向→`vuln_authz_*`/`chain_analyst`。
+### 2. 清点规程与逐点申报
+按单元对全量还原源码、配置与 `src/_ir/` 确定性 IR 子树做 sink-first 批扫（grep 签名见 annex §2），每条 `sink_row_ref` 记 `file:line`（或 `config_key`+write path）+ 值来源 + 净化函数或 0 命中。`findings.kind=vuln-server-injection`（连字符）；候选取六件套（`point_id`=族+入口+sink+charset+变体；LDAP filter/DN、reload、日志消费者均拆点），并标明 `Requires → Provides → StateCarrier`（认证绕过/敏感枚举/出站拉取/二阶配置污染）。
 
-### 2. 清点规程
+### 3. 语义覆盖、基线 Provenance 与反向链（对齐 `vuln_per_point_audit.md` & `vuln_static_audit_gate.md`）
+本专家为 `static_audit_coverage.unit=semantic_unit` 专家，覆盖主体为目录冻结的 `si01..si07`（7 单元每项在 `coverage_matrix.csv` 有且仅有一条闭环行），不把接口清单总行数当覆盖分母：
+- **基线 Provenance**：从宿主绑定的 `materials/index.json` 读取 `status=available` 的 accepted `interface_inventory`（及工单冻结的 `assigned_baseline_identities` provenance anchor）；如注入可选 `attack_surface` 仅作组件/信任域语义补充。
+- **Sink-First 全库批扫 + 反向追溯**：先对全量还原源码、配置、`src/_ir/` 确定性 IR 子树及非接口/延迟触发面执行 sink-first 批扫，再从每个命中 sink 逐跳反向追溯（`reverse_trace`）构造、封装、调用者直至真实入口并锚定到 accepted `interface_inventory` provenance。反向链不得停在 handler/facade/service/DAO/注解/setter，终态必为 `entry|unreachable|blocked|static_unknown` 且与正向 `taint_path` 一致；无法映射基线记 `unmapped_baseline_gap` 并交 `surface_mapper`/`api_extractor`。
+- **非接口面与 0 命中**：自定义 TCP/UDP、IPC/socket、scheduler/job/queue、配置导入/restore 等入非接口 ledger。结论值域 `candidate|refuted|not_applicable|unresolved`；判真实汇点 `refuted` 前必过安全包装三问（非字符串/复合/编码逃逸、持久化二阶回读落差、内部执行身份提权），附 `falsify_by`+行号；`0` 命中必附阳性对照与作用域声明；截断/未还原活跃载体只能 `unresolved/gap`。
+- **三件套对账**：`coverage_matrix.csv` 按 `vuln-static-audit/v1` 表头经确定性脚本生成；`coverage_reconciliation.json` 独立复算 B/M 差集、traces、groups（强等效且成员三方字面一致）、gaps 与 `declared_summary`；`analysis_report.md` 顶层结论块与 JSON 严格一致。
 
-按族取 sink 签名(**grep 表+行号 annex §2**):LDAP/XPath·模板/JNDI·CRLF/邮件头·日志写·配置 setter→write path(母本 §3.1/§3.2)。**一条**=`sink_row_ref`=拼接原文行 `file:line`+值来源+净化函数名或「grep 0 命中」;配置族给 `config_key`+write path。禁止清单条数当有效面。**申报**=`findings.kind=vuln-server-injection`(连字符,正源 contracts §4.5 本档行,禁止下划线),消费方引 §4.5:123 原集合(禁止扩充)。逐点六件套;`point_id`=族+入口+sink+charset+变体;filter/DN、reload、日志读者均拆点。
+### 4. 字符集分析与值变指令二阶回溯
+逐 sink 判定宿主 **meta charset** 并核查净化函数（定义行或 0 命中）是否全覆盖：LDAP **Filter**（RFC2254 `\ * ( ) NUL`）与 **DN**（RFC2253 `\ # + < > , ; " =`+首尾空格）为两套字符集，缺一即漏；黑名单只滤 `\n` 漏 `\r` 属未覆盖；判不出记 `unresolved`。污点源覆 HTTP、上传文件名、DB 二阶值、队列与配置 import/restore；不可控源（硬编码/纯 int/`uniqid()`）排伪；二阶配置须核查 reload/restart/restore 重解析触发路径。
 
-### 3. 本类 sink 覆盖矩阵(g3;E 类专属义务)
+### 5. `verification_spec`（交 `dynamic_prober`）
+四必答：① 输入形态（入口+字段+含编码态 payload）；② 预期差异（报错/结果形/新增响应头或日志行/OOB 外带）；③ 良性对照与消费者确证；④ 标「待运行实例证据」移交 `dynamic_prober`（引擎/容器是否实际解析 meta 字符）。
 
-「无发现」合法但必须附**覆盖缺口**说明,E 类**必须附本类八族覆盖矩阵、真实接口/攻击面 coverage matrix 与 reconciliation**(折算自 contracts §4.5:137+catalog:160;禁止写「覆盖说明」)。**矩阵=行(真实 baseline identity × 八族适用性)× 列(字符集是否判出 §4+消费/回显面+reverse_trace 终态+结论)**。结论值域:**candidate|refuted|not_applicable|unresolved**(禁止「看过」充数),`refuted` 带 `falsify_by`+行号(技法篇)。**分母**=accepted `interface_inventory` 真实 identity ∪ 八族命中行中的已映射面;如注入可选 `attack_surface`,其 identity 只作语义补充;切出行计入分母、单列「非靶」;禁止悄悄减。**未覆盖**=差集逐项「位置＋为何没走＋谁能补」落「已派发」或「显式 skip＋reason」(`[K]` 派),进 `ar:coverage/matrix.json`。**0 命中两件套**:①阳性对照(同次普查命中异类 >=1);②作用域写死「本资产无」;禁止外推产品线;缺「值→meta 升级验证」的 0=**缺失陈述;禁止当否证引**(annex §4)。
-
-### 3A. 真实基线消费、sink→source 反向链与非接口面(g3)
-
-每次审计先读取 `context/product_material_index/static_baselines.json` 中 accepted 的 `interface_inventory`，并把其真实 identifier 集合记为接口分母 `B`；如注入可选 `attack_surface`，仅将其作为组件与边界语义补充。不得先从全库 grep 生成分母，也不得用数字循环、历史报告、非 materials-index 文件或接口名启发式替代。每个 interface row 必须定位到真实源码/配置文件与 handler/symbol；来源或入口不清时只能 `unresolved/gap`，不得静默排除。
-
-审计工作从本类八族 sink 开始反向追：先定位 sink 行，再逐跳追构造、参数封装、调用者、路由/协议入口或配置导入入口；每跳给出 `file:line` 与真实控制/数据语义。反向链不得停在 handler、facade、service、DAO、注解或配置 setter 就终止；只有得到映射回 accepted baseline 的 `entry`、有作用域与拒绝态语义的 `blocked`、有调用图/常量证据的 `unreachable`，或明确补证 owner 的 `static_unknown` 时才能定稿。反向终态必须与正向 taint path 一致。只给正向链或只给 sink 计数，g3/g5 不允许写 `complete/achieved`。
-
-非 HTTP 入口与接口外可达面必须单独建 ledger：自定义 TCP/UDP 端口与二进制协议、本地 IPC/socket、scheduler/job/queue 消费、agent callback、内部管理 probe、配置导入/restore、容器或 bridge 内部入口均按 accepted `attack_surface` identity 登记。无法映射到当前 baseline 的面写 `unmapped_baseline_gap` 并交给 surface_mapper/api_extractor，不得删除分母。每条非接口面记录 `baseline_key`、identifier、入口/监听位置、协议或调度语法、输入来源、sink/reverse_trace 终态、证据 refs 和补证 owner。
-
-`coverage_matrix.csv` 每行使用真实 baseline identity，建议列：
-
-```text
-baseline_key,baseline_identifier,row_locator,source_path,handler_line,method,path_or_symbol,
-family,source_input,construction_line,sanitizer_state,charset_state,sink_location,
-consumer_or_oracle,result,group_id,basis,falsify_by,falsify_line,evidence_refs,
-point_ids,audit_state,unresolved_reason,makeup_owner,next_step
-```
-
-结果值域固定为 `candidate|refuted|not_applicable|unresolved`。八族矩阵只能作为类别轴叠加在这个真实分母上，不得替换接口/攻击面身份。同一过滤链、同一入口或同一配置解析器允许共享分组，但必须给出 `group_id`、共享实现的 `file:line`、分组成员定位、成员数、适用条件；一个泛化 grep observation 或一个控制区间不得复制给全部行。出现 `head`/`head -n` 截断、SIGPIPE、遗漏材料索引登记的源码/配置根、字符集只部分验证时，相关行只能 `unresolved/gap`，不能 `refuted/not_applicable`。
-
-`coverage_reconciliation.json` 必须记录：baseline key、输入文件/evidence、解析行数、矩阵 identity 集合 `M`、分母 `B`、`missing(B-M)`、`synthetic(M-B)`、duplicate/ambiguous identity、非接口面 ledger、candidate/refuted/not_applicable/unresolved 计数、point_id 映射、共享分组引用和未消费/未解析清单。`analysis_report.md` 顶部的接口与非接口覆盖率必须由该 JSON 或同一 source 数据计算；两者不一致时按低者并置 `partial/top_gaps`。
-
-### 4. 注入字符集分析(g1;特有输出增量 contracts:137)
-
-每族判其宿主语法 **meta charset**(哪些字符是边界)+净化是否**覆盖该 charset**。**各族完整 charset 值域=技法篇 §1,本篇给判据+LDAP 内样**。LDAP:**search filter**(RFC2254 `\ * ( ) NUL`)与 **DN**(RFC2253 `\ # + < > , ; " =`+首尾空格)是**两套**(判例 annex §5),**只滤一套=漏判**。他族 charset=技法篇 §1(XPath/CRLF 单双/配置 V1–V10/模板探测集)。净化对照须给**函数名+定义行** 或「grep 0 命中」;黑名单不全(只滤 `\n` 漏 `\r`)=未覆盖。**判不出 charset -> 待定档**,禁止默认「已净化」。
-
-### 5. 值变指令回溯与二阶
-
-按 §1「值变指令」逐 sink 问:writer 是否当字面落盘/拼串、parser 是否按语法 token 化(`\n`=新行、`]`=section、`(`=filter 边界)?不对齐=根因。**源面**禁止只查 HTTP:参数/header/cookie/body、上传文件名、**数据库二阶值**、消息队列、配置 restore/import(annex §3)。`taint_path`=逐跳 `file:line` **且必含净化那一跳**。污点源须**攻击者可控**:源自 `uniqid()`/int/硬编码者**非可控 -> sink 存在不成立注入**(判例 annex §5)。二阶:写侧「成功」;禁止等于「被下游 parser 重解析」(须查 trigger 重载/重启/restore)。
-
-### 6. `verification_spec`(g4,交 `dynamic_prober`)
-
-=**请求规格**(catalog §3.2:177);合格=让 `dynamic_prober` 产 `probe{…}`。四必答(本档折算,annex §6):①输入形态=入口+字段/构造点+该族 payload(含 charset 编码态);②预期差异=错误族文本/结果形状/响应头新增(CRLF)/日志新增行/带外产物(JNDI 回连·poison→include);③对照=良性同形+消费者确证跑过;④留给对方定的(写「**待运行实例证据**」+移交 `dynamic_prober`)=值是否真跨 meta 边界、引擎/容器是否拒换行(annex §6)。
-
-### 7. status·停止·双类（g2 活形式）
-
-三枚 token(正源 contracts §3,禁止自造互替,派单 `[K]`):`NEED_RESTORATION`=墙不可读->墙类型三值 `packing｜encryption｜obfuscation`(→`code_restorer`/`extractor`)/`NEED_EXTRACTION`=内层未解出(→`extractor`)/`NEED_SECOND_MEANS`=引还原产物缺二次复验。顶层 `Delivery.status` 仅按当前合同枚举填 `complete|partial|blocked`（禁自封 `achieved`）；`stop_reason` 六值=`budget_exhausted｜frontier_stalled｜evidence_unavailable｜out_of_task_scope｜operator_halt｜rework_superseded`。**双类申报**:同位置多类->照常申报(`[K]` 标冲突、`conductor` 按 catalog §3.2 仲裁),禁止因「另一档大概也会报」就不报、禁止自裁。日志 poison→LFI/JNDI→RCE 链(含 Log4Shell ⑤×⑦)归 `chain_analyst`(annex §7)。`retro_adversary`=「**T 类**判负 100% 复核、**其余抽查**」(catalog §3.1)优先级高于本档。
+### 6. 状态、停止与双类申报
+缺口 token 仅用 `NEED_RESTORATION`（`packing|encryption|obfuscation`）、`NEED_EXTRACTION`、`NEED_SECOND_MEANS`。顶层 `Delivery.status` 填 `complete|partial|blocked`（禁自封 `achieved`）；`stop_reason` 仅 `budget_exhausted|frontier_stalled|evidence_unavailable|out_of_task_scope|operator_halt|rework_superseded`。同位置多类照常双类申报交 `conductor` 仲裁；跨类多跳链（如日志 poison→LFI/JNDI→RCE）交 `chain_analyst`。

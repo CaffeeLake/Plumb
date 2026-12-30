@@ -71,7 +71,16 @@ def _supports_watch_response(transport):
 
 def _native_subagents_requested(request):
     capability = request.capability_request
-    return bool(capability and 'subagents' in capability.features.required)
+    if not capability:
+        return False
+    if 'subagents' in capability.features.required:
+        return True
+    if 'subagents' in capability.features.optional:
+        receipt = request.capability_receipt
+        if receipt is None:
+            return not request.lab_observation_mode
+        return 'subagents' in (receipt.get('features') or ())
+    return False
 
 
 def _without_subagents_capability(request):
@@ -80,31 +89,49 @@ def _without_subagents_capability(request):
     capability = request.capability_request
     if capability is None:
         return request
+    had_native_goal = _native_goal_requested(request)
     remaining_required = tuple(name for name in capability.features.required if name != 'subagents')
     remaining_optional = tuple(name for name in capability.features.optional if name != 'subagents')
     if not (remaining_required or remaining_optional or capability.features.parameters):
         if capability.profile is None:
-            return replace(request, capability_request=None)
-        return replace(
+            updated = replace(request, capability_request=None)
+        else:
+            updated = replace(
+                request,
+                capability_request=replace(capability, features=FeatureSet()),
+            )
+    else:
+        updated = replace(
             request,
-            capability_request=replace(capability, features=FeatureSet()),
-        )
-    return replace(
-        request,
-        capability_request=replace(
-            capability,
-            features=FeatureSet(
-                required=remaining_required,
-                optional=remaining_optional,
-                parameters=capability.features.parameters,
+            capability_request=replace(
+                capability,
+                features=FeatureSet(
+                    required=remaining_required,
+                    optional=remaining_optional,
+                    parameters=capability.features.parameters,
+                ),
             ),
-        ),
-    )
+        )
+    if had_native_goal and not _native_goal_requested(updated):
+        raise CodexError('Internal capability invariant violated: native_goal lost during subagent fallback.')
+    return updated
 
 
 def _native_goal_requested(request):
     capability = request.capability_request
-    return bool(capability and 'native_goal' in capability.features.required)
+    if not capability:
+        return False
+    if 'native_goal' in capability.features.required:
+        return True
+    if 'native_goal' in capability.features.optional:
+        params = dict(capability.features.parameters)
+        if not params.get('native_goal_objective'):
+            return False
+        receipt = request.capability_receipt
+        if receipt is None:
+            return True
+        return 'native_goal' in (receipt.get('features') or ())
+    return False
 
 
 def _rollout_missing(error):
@@ -224,16 +251,20 @@ class AppServerExecutor(Executor):
             try:
                 receipt = require_capability(request, self.executable, model, self.provider, 'app-server')
             except ExecutorError as error:
+                missing = error.diagnostics.get('missing_features') or ()
+                subagent_only_gap = (
+                    error.diagnostics.get('capability_state') in ('missing_profile', 'unverified')
+                    or ('subagents' in missing and 'native_goal' not in missing)
+                )
                 if (
                     _native_subagents_requested(request)
                     and request.role == 'expert'
                     and request.tool_profile in ('structured', 'native_read')
                     and not request.lab_observation_mode
+                    and not request.native_goal_resume
+                    and not getattr(request, 'finalization_only', False)
                     and error.diagnostics.get('error_kind') == 'executor_capability_unsupported'
-                    and (
-                        error.diagnostics.get('capability_state') in ('missing_profile', 'unverified')
-                        or 'subagents' in (error.diagnostics.get('missing_features') or ())
-                    )
+                    and subagent_only_gap
                 ):
                     request = _without_subagents_capability(request)
                     receipt = require_capability(request, self.executable, model, self.provider, 'app-server')
@@ -244,7 +275,8 @@ class AppServerExecutor(Executor):
             # The explicit probe must exercise the bridge before a verified receipt exists.
             # _summarize_probe still fails closed if the provider catalog or child lifecycle
             # evidence is missing.
-            request = replace(request, capability_receipt={'features': ['subagents']})
+            probe_features = ['subagents', *(['native_goal'] if _native_goal_requested(request) else [])]
+            request = replace(request, capability_receipt={'features': probe_features})
         try:
             if self.provider is not None:
                 self.provider.validate_for_run(model)
@@ -263,7 +295,25 @@ class AppServerExecutor(Executor):
             request, current_attempt=True, include_schema=not native_goal_active,
             wire_schema=wire_schema,
         )
-        precheck = provider_input_precheck(prompt, wire_schema, request.dynamic_tools)
+        effective_precheck_prompt = prompt
+        if native_goal_active:
+            from plumb.executor.native_goal_runtime import RESEARCH_INSTRUCTIONS
+
+            effective_precheck_prompt = (
+                prompt
+                + RESEARCH_INSTRUCTIONS
+                + '\nCandidate Delivery schema (only submit when ready; interim research progress may be prose):\n'
+                + json.dumps(request.output_schema, ensure_ascii=False)
+            )
+        effective_precheck_tools = tuple(request.dynamic_tools)
+        if native_subagents_active and request.role == 'expert' and request.tool_profile != 'format_repair':
+            from plumb.executor.subagent_bridge import subagent_tool_specs
+
+            existing_names = {tool['name'] for tool in effective_precheck_tools}
+            effective_precheck_tools += tuple(
+                spec for spec in subagent_tool_specs() if spec['name'] not in existing_names
+            )
+        precheck = provider_input_precheck(effective_precheck_prompt, wire_schema, effective_precheck_tools)
         if not precheck['within_limit']:
             raise CodexError(
                 'Codex app-server input exceeds the 1,048,576-character provider limit before transport start.',
@@ -340,6 +390,7 @@ class _Runtime:
         self.state = TurnState(self.request)
         self.responses = {}
         self.steering = Steering(self)
+        self.steered_turn_ids = set()
         self.phase = 'spawn'
         self.pending_tools = []
         self.policy = policy or AppServerPolicy()
@@ -375,7 +426,21 @@ class _Runtime:
         if name in SUBAGENT_TOOLS:
             if self.subagent_bridge is None:
                 return {'status': 'blocked', 'error': 'Native subagent bridge is not enabled for this role.'}
-            return self.subagent_bridge.call(name, arguments, call_id=call_id)
+            try:
+                return self.subagent_bridge.call(name, arguments, call_id=call_id)
+            except ExecutorError as error:
+                if error.diagnostics.get('error_kind') == 'subagent_capacity_exceeded':
+                    return {
+                        'status': 'blocked',
+                        'code': 'subagent_capacity_exceeded',
+                        'error': str(error),
+                        'max_children': error.diagnostics.get('max_children', 5),
+                        'instruction': (
+                            'Active subagent concurrency ceiling reached. Wait for at least one '
+                            'in-flight child via plumb_subagent_wait before calling plumb_subagent_spawn.'
+                        ),
+                    }
+                raise
         if self._base_call_tool is None:
             return {'status': 'blocked', 'error': 'Tool is not enabled by the Plumb authorization.'}
         return self._base_call_tool(name, arguments, call_id)
@@ -412,6 +477,11 @@ class _Runtime:
             self.steering.abort(stopped or ('executor_error' if failure else 'turn_finished'), cause=failure)
         except Exception as error:
             failure = error
+        if self.subagent_runner is not None:
+            try:
+                self.subagent_runner.stop_all_active()
+            except Exception:
+                pass
         try:
             self._close(failure=failure, stopped=stopped)
         except CodexError as error:
@@ -512,14 +582,34 @@ class _Runtime:
         diagnostics['retryable_startup'] = (isinstance(error, ProtocolTimeout)
             and self.phase == 'initialize' and not self.state.starting
             and getattr(error, 'cleanup_confirmed', True))
-        if (self.phase in ('spawn', 'initialize') and not self.state.starting
-                and not diagnostics['retryable_startup']
-                and _looks_like_strict_config_error(message, self.transport.diagnostics.get('stderr', ''))):
-            diagnostics['error_kind'] = 'executor_config_invalid'
+        stderr_text = self.transport.diagnostics.get('stderr', '')
+        if (
+            isinstance(error, RpcError)
+            and error.body.get('code') == -32601
+            and str(self.phase or '').startswith('thread/goal/')
+        ):
+            diagnostics['error_kind'] = 'executor_capability_unsupported'
             diagnostics['remediation_hint'] = (
-                '检测到 Codex 配置文件（如 ~/.codex/config.toml）包含 --strict-config 不识别的字段或语法错误；'
-                '请移除未知字段（或使用干净的 CODEX_HOME）后执行 /continue 恢复，无需重复自动重试。'
+                'Installed Codex CLI does not implement native goal RPCs (thread/goal/*); '
+                'upgrade Codex CLI (>= 0.166) or pass --transport exec where supported.'
             )
+        elif (self.phase in ('spawn', 'initialize') and not self.state.starting
+                and not diagnostics['retryable_startup']
+                and _looks_like_strict_config_error(message, stderr_text)):
+            combined_lower = f'{message}\n{stderr_text}'.lower()
+            if _native_goal_active(self.request) and ('features.goals' in combined_lower or '`goals`' in combined_lower):
+                diagnostics['error_kind'] = 'executor_capability_unsupported'
+                diagnostics['remediation_hint'] = (
+                    'Installed Codex CLI rejected -c features.goals=true under --strict-config; '
+                    'upgrade Codex CLI (>= 0.166) to use native goal execution.'
+                )
+            else:
+                diagnostics['error_kind'] = 'executor_config_invalid'
+                diagnostics['remediation_hint'] = (
+                    'Codex configuration (e.g. ~/.codex/config.toml) contains fields or syntax '
+                    'rejected by --strict-config; remove unknown fields or use a clean CODEX_HOME, '
+                    'then run /continue.'
+                )
             if not diagnostics.get('config_identity'):
                 try:
                     from plumb.executor.tool_profiles import configuration_home
@@ -588,8 +678,9 @@ class _Runtime:
             'expected_codex_home': str(expected_root),
             'observed_rollout_path': str(rollout_path),
             'remediation_hint': (
-                '检测到 codex 启动脚本覆盖了 CODEX_HOME，导致 rollout 写入外部目录；'
-                '请将包装脚本中的 export CODEX_HOME=... 改为 export CODEX_HOME="${CODEX_HOME:-...}"。'
+                'Codex launcher script overrode CODEX_HOME and wrote rollout files outside the '
+                'isolated directory; update export CODEX_HOME=... in the wrapper script to '
+                'export CODEX_HOME="${CODEX_HOME:-...}".'
             ),
         }
         self.codex_home_breach = breach
@@ -762,7 +853,7 @@ class _Runtime:
         return count
 
     def _active_timely_turn_id(self):
-        if getattr(self.state, 'stage', None) == 'research':
+        if getattr(self.state, 'stage', None) in ('research', 'packaging'):
             return None
         final_turn_id = getattr(self.state, 'final_turn_id', None)
         if final_turn_id is not None:
@@ -889,6 +980,13 @@ class _Runtime:
 
     def _steer(self):
         self.steering.check()
+        if (
+            getattr(self, 'quiescing', False)
+            or getattr(self, 'packaging', False)
+            or getattr(self, 'finalizing', False)
+            or self.state.turn_id is None
+        ):
+            return
         if self.steering.pending is not None or self.request.pending_input is None:
             return
         # Throttle control-plane polling when queued stream frames are draining, while still

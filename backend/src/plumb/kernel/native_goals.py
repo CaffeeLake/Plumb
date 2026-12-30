@@ -7,13 +7,28 @@ from plumb.kernel import statuses
 from plumb.kernel.agents import AGENTS
 
 
-def attach_native_goal(store, session, request, *, work=None):
+def attach_native_goal(
+    store,
+    session,
+    request,
+    *,
+    work=None,
+    default_enabled: bool = False,
+    supports_host_tools: bool = False,
+):
     task = store.load_task(session.task_id).record
+    structured_ready = bool(
+        supports_host_tools
+        and not request.lab_observation_mode
+        and (request.dynamic_tools or request.tool_profile == 'structured')
+    )
+    goal_enabled = bool(task.goal_criteria) or (bool(default_enabled) and structured_ready)
     if (
-        not task.goal_criteria
+        not goal_enabled
         or request.role != 'expert'
         or session.repair_of_session_id
-        or (request.capability_request and 'subagents' in request.capability_request.features.required)
+        or getattr(request, 'finalization_only', False)
+        or request.tool_profile in ('format_repair', 'lead', 'dialogue')
     ):
         return request
     if work is None:
@@ -28,8 +43,13 @@ def attach_native_goal(store, session, request, *, work=None):
     )
     capability = request.capability_request or CapabilityRequest()
     features = capability.features
-    requested = FeatureSet(required=(*features.required, 'native_goal'), optional=features.optional,
-                           parameters=(*features.parameters, ('native_goal_objective', objective)))
+    required = features.required if 'native_goal' in features.required else (*features.required, 'native_goal')
+    params = tuple(pair for pair in features.parameters if pair[0] != 'native_goal_objective')
+    requested = FeatureSet(
+        required=required,
+        optional=features.optional,
+        parameters=(*params, ('native_goal_objective', objective)),
+    )
     saved = _resumable_goal(store, session)
     return replace(request,
         capability_request=replace(capability, transport='app-server', features=requested),
@@ -41,8 +61,12 @@ def attach_native_goal(store, session, request, *, work=None):
 
 
 def _is_author(store, work):
-    if (work.exit_review_for or work.expert_id.startswith('review_')
-            or work.research_stage.endswith(':challenge')):
+    if (
+        work.exit_review_for
+        or getattr(work, 'acceptance_scope', 'research') == 'delivery_repair'
+        or work.expert_id.startswith('review_')
+        or work.research_stage.endswith(':challenge')
+    ):
         return False
     return not any(row.get('kind') == 'goal_verification_requested'
                    and row.get('work_order_id') == work.work_order_id
@@ -72,8 +96,15 @@ def record_native_goal(store, session_id, event):
         agent, revision = transaction._repo.load(AGENTS, session.agent_id)
         if agent.get('active_session_id') != session_id:
             return
-        saved = {key: event[key] for key in ('action', 'thread_id', 'goal', 'tool_contract',
-                                            'cleanup_confirmed', 'usage_total', 'usage_complete') if key in event}
+        saved = {
+            key: event[key]
+            for key in (
+                'action', 'thread_id', 'goal', 'tool_contract',
+                'cleanup_confirmed', 'usage_total', 'usage_complete',
+                'parent_baseline_complete', 'child_usage_incomplete',
+            )
+            if key in event
+        }
         saved.update(work_order_id=session.work_order_id, source_session_id=session_id)
         # Shared experts may visit another work order while this one's goal remains paused.
         goals = {**agent.get('native_goals', {}), session.work_order_id: saved}

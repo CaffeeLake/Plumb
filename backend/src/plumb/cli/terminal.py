@@ -172,7 +172,7 @@ def terminal_main(argv, *, service_factory, out, input_stream):
             if args.explicit_prompt is not None and args.prompt:
                 raise ValueError(tr('请只提供一个 prompt。', 'Please provide only one prompt.'))
             args.workspace = resolved_ws
-            args.executor_transport = args.transport or 'exec'
+            args.executor_transport = args.transport
             terminal = Terminal(args, service_factory, out, input_stream)
             try:
                 return _terminal_command(args, terminal)
@@ -478,8 +478,23 @@ class Terminal:
         exit_source, error_type = 'terminal_return', None
         try:
             if self.input_stream is sys.stdin and self.out.isatty():
-                self.args.executor_transport = 'app-server'
-                if os.environ.get('PLUMB_CODEX_TRANSPORT') == 'exec':
+                from plumb.config import resolve_workspace
+                from plumb.runtime_boot import validate_workspace_transport
+
+                explicit_transport = (
+                    getattr(self.args, 'transport', None)
+                    or getattr(self.args, 'executor_transport', None)
+                )
+                if explicit_transport == 'exec':
+                    validate_workspace_transport(
+                        resolve_workspace(self.args.workspace), explicit_transport='exec',
+                    )
+                    controller.notice(tr(
+                        '已按 --transport exec 运行；每段回复完成后显示。',
+                        'Running with --transport exec; replies display once each turn finishes.',
+                    ))
+                elif explicit_transport is None and os.environ.get('PLUMB_CODEX_TRANSPORT') == 'exec':
+                    validate_workspace_transport(resolve_workspace(self.args.workspace))
                     controller.notice(tr(
                         '已按 PLUMB_CODEX_TRANSPORT=exec 运行；每段回复完成后显示。',
                         'Running with PLUMB_CODEX_TRANSPORT=exec; replies display once each turn finishes.',

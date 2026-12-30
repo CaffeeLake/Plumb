@@ -247,10 +247,12 @@ class TaskControls:
                     research_replacements = materialize_operator_research_replacements(
                         store, self._ids, task_id)
                     rebound_dependents = _rebind_replaced_dependents(store, self._ids, task_id)
+                    from plumb.service.debug_expert import is_debug_expert_task
                     from plumb.workflow.conductor.planning_protocol import activate_protocol
 
-                    activate_protocol(store, self._ids, task_id, now)
-                    continue_planning(store, self._ids, task_id, now)
+                    if not is_debug_expert_task(store, task_id):
+                        activate_protocol(store, self._ids, task_id, now)
+                        continue_planning(store, self._ids, task_id, now)
         return {**self.status(task_id),
                 'runtime_replacements': list(runtime_replacements),
                 'research_replacements': list(research_replacements),

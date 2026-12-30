@@ -32,13 +32,13 @@ validity: {as_of: "2026-12-07", review_by: "2027-06-07", target_range: "最终�
 
 ```text
 out-{session_id}/
-├── analysis_report.md                                    # 6 节产品总览报告
-├── report.json                                           # 机读索引（含 findings[]）
-├── coverage_limits.csv                                   # 固定 10 列覆盖边界表
-└── reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md  # 每条 PoC 一份 12 节独立报告
+├── analysis_report.md      # 6 节产品总览报告
+├── report.json             # 机读索引（含 findings[]）
+├── coverage_limits.csv     # 固定 10 列覆盖边界表
+└── reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md  # 单 PoC 12 节独立报告
 ```
 
-- **No-Chain Fast Path（无 accepted PoC）**：不生成 `reports/`；直接交付 `findings: []` 的 `report.json`、6 节无链态 `analysis_report.md` 与 `coverage_limits.csv`。
+- **No-Chain Fast Path（无 accepted RCE PoC）与单调保留**：不建 `reports/`，直接交付 `findings: []` 的 `report.json`、6 节无 RCE 链 `analysis_report.md` 与 `coverage_limits.csv`，并在 §1 与 §5 如实分层保留已验证 `non_rce` 能力（禁虚构 RCE，禁触发 `poc_author` 脚本）；同实例刷新或 `limited_report`/`closure_report` 严禁静默丢弃此前已接纳或已验证的任何发现。
 - **完整路径（存在 accepted PoC）**：每条 PoC 一份独立 12 节报告（禁多漏洞合并），在 `report.json.findings[]` 逐条绑定 `{poc_id, chain_id, auth_mode, report_path}`。
 - `report.json` 必填：`target`、`sections`、`claims`（含 `section_id/statement/verdict/evidence_refs/confidence`）、`findings`、`open_items`、`stop_reasons`、`coverage_refs`。
 - `coverage_limits.csv` 固定 10 列：`scope_id,scope_type,covered_scope,method_source,result,evidence_ref,limit_reason,disposition,next_action,status`。
@@ -63,11 +63,11 @@ out-{session_id}/
 ### 3. 产品级 6 节总览报告规程（Type B）
 
 适用于 `out-{session_id}/analysis_report.md`：
-1. `## 1. 执行摘要与核心发现总表`（总发现数、按 `auth_mode` 汇总表与独立报告路径；无链时明示 No-Chain）；
+1. `## 1. 执行摘要与核心发现总表`（总发现数、按 `auth_mode` 汇总表与独立报告路径，以及已验证 `non_rce` 能力分层汇总；无 RCE 链时明示 No-Chain 并保留已验证 `non_rce` 成果）；
 2. `## 2. 目标产品与授权实验环境`（版本、部署拓扑、环境指纹与验证边界总述）；
 3. `## 3. 认证与信任边界总图`（主要入口面认证分布与未授权/认证后严格分界）；
 4. `## 4. 逐漏洞独立报告导航`（按 `unauth_rce`/`auth_rce` 列出每条链的一句话机理、PoC CLI 与 12 节独立报告链接，不重复正文）；
-5. `## 5. 覆盖分母、未固化链与剩余缺口`（与 `coverage_limits.csv` 对齐，保留 `open_items`、`stop_reason` 与独立复核/反驳全量）；
+5. `## 5. 覆盖分母、未固化链与剩余缺口`（与 `coverage_limits.csv` 对齐，完整保留已验证 `non_rce` 能力明细、未固化链、`open_items`、`stop_reason` 与独立复核/反驳全量）；
 6. `## 6. 产品级系统性修复优先级建议`（跨漏洞共性架构与安全基线整改路线）。
 
 ### 4. 装配流程与状态纪律

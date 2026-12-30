@@ -372,7 +372,8 @@ def _summarize_probe(receipt, request, observer, checks, events):
     receipt['catalog_observation_problem'] = bool(observer.catalogs and problems)
     if native_subagents:
         observed = any(native_subagent_catalog(catalog) for catalog in observer.catalogs)
-        receipt['features'] = [SUBAGENT_FEATURE] if observed else []
+        prior_features = [f for f in (receipt.get('features') or ()) if f != SUBAGENT_FEATURE]
+        receipt['features'] = ([*prior_features, SUBAGENT_FEATURE] if observed else prior_features)
         if not observed:
             problems.append('Native Codex subagent tools were not observed in the provider catalog.')
         if _native_runner_probe(request):

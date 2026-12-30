@@ -45,8 +45,8 @@ kb_policy:
 
 - **输入**：已就绪运行环境（`inputs/runtime_env/`）或目标制品引用、容器/宿主机现场证据。
 - **推荐默认：v2 物化只读目录模式（禁止重压 `.tar.gz`）**：
-  1. **运行时优先 + 包内未启动模块补齐**：存在就绪运行环境时，先从运行中目标服务完整提取应用代码、配置、模板与依赖到 `$PLUMB_SESSION_OUT/extracted_tree`；若原始制品包中还存在当前运行态未拉起的 WAR/Webapp/核心模块，一并展开进只读树并在 `analysis_report.md` 标 `runtime_active=false`（避免漏提核心业务组件）；随单轻配置附件仅作补充，**严禁只解压配置附件就标 `complete`**；
-  2. 过滤缓存/日志后执行 `chmod -R a-w <extracted_root_abs>`，一次遍历生成 `file_index.txt`、`file_count`、`extension_counts`（含无后缀 ELF/PE/Mach-O）与归一化 `detected_stacks`（如 `["java","jar"]`/`["dotnet","dll"]`/`["python","pyc"]`/`["php"]`/`["nodejs"]`/`["go","elf"]`）；并在最终 **`Delivery.open_items` 第 1 条**（≤140 字）与 `analysis_report.md` 同步写出 `observed_surface_signals: <线索>`（如 SAML/OIDC/JWT、反序列化库、脚本引擎、非 HTTP 二进制、未启动 WAR），供 `conductor` 直接看见并选派专项；
+  1. **严格执行 `runtime_active` 实况 ∪ 完整静态伴生闭包（`runtime_active truth ∪ full static companion closure`）**：存在就绪运行环境时，先从运行中目标服务完整提取应用代码、**运行态生效的渲染配置**（含启动参数/环境变量映射）、模板与依赖到 `$PLUMB_SESSION_OUT/extracted_tree`，并在只读化（`chmod -R a-w`）前采样记录**权限与属主拓扑**（服务运行用户、`setuid`/`setgid`/capabilities 及关键目录权限边界）写入 `analysis_report.md`；同时将原始制品包内当前运行态未拉起的 WAR/Webapp/伴生守护/独立子模块一并展开进只读树并标 `runtime_active=false`（避免漏提核心业务组件与独立信任域）；随单轻配置附件仅作补充，**严禁只解压配置附件就标 `complete`**；
+  2. 过滤缓存/日志后执行 `chmod -R a-w <extracted_root_abs>`，一次遍历生成 `file_index.txt`、`file_count`、`extension_counts`（含无后缀 ELF/PE/Mach-O）与归一化 `detected_stacks`（如 `["java","jar"]`/`["dotnet","dll"]`/`["python","pyc"]`/`["php"]`/`["nodejs"]`/`["go","elf"]`）；并在最终 **`Delivery.open_items` 第 1 条**（≤140 字）与 `analysis_report.md` 同步置顶写出 `observed_surface_signals: <线索>`——显式暴露**独立信任域**（独立管理子应用、伴生服务、非 HTTP 守护进程、特权边界）以及 SAML/OIDC/JWT、反序列化库、脚本引擎、未启动模块等关键信号，供 `conductor` 直接看见并选派专项；
   3. **严禁将已展开目录重压回 `.tar.gz`**；
   4. 用 `plumb_artifact_submit` inline `content` 提交轻量指针 `extraction_location.json`（必填 `extension_counts`、`detected_stacks`）：
      ```json

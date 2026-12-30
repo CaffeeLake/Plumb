@@ -38,7 +38,7 @@ constraints:
 - `poc/<auth_mode>/<chain_id>/poc.py`：每个稳定 RCE 链一个脚本目录，脚本名固定为 `poc.py`。
 - `repro.md` 与 `evidence.json`：与脚本同目录，说明命令行、步骤、预期输出、失败对照、runlog 与脚本哈希。
 
-`auth_mode` 固定为 `unauth_rce|auth_rce`。两类同时存在时必须分别生成；不能把认证后脚本伪装成未授权脚本，也不能在一个 CLI 中合并两类入口。
+`auth_mode` 固定为 `unauth_rce|auth_rce`。两类同时存在时必须分别生成；不能把认证后脚本伪装成未授权脚本，也不能在一个 CLI 中合并两类入口。已动态验证的 `non_rce` 发现须单调保留并汇总于 `analysis_report.md`（§1 与 §5），不得为其生成 `poc/` RCE 脚本（与 `poc_author` 的 `deliver_non_rce_poc` 边界一致）。
 
 ### 2. 可写路径
 
@@ -98,7 +98,7 @@ out-{session_id}/
 ## 12. CWE and CVSS — CWE 与 CVSS 定位
 ```
 
-报告必须严格区分未认证（`unauth_rce`）与认证后（`auth_rce`）结果，不得把需要登录的执行写成未授权 RCE；`confirmed` 只能引用 `review_attack_validator` 的最终盲重放证据；动态验证须并列阳性运行、阴性对照与验证边界/负面项。
+报告必须严格区分未认证（`unauth_rce`）与认证后（`auth_rce`）结果，不得把需要登录的执行写成未授权 RCE；`confirmed` 只能引用 `review_attack_validator` 的最终盲重放证据；动态验证须并列阳性运行、阴性对照与验证边界/负面项。已动态验证的 `non_rce` 发现须在总览报告 §1 与 §5 单调保留、不得随报告刷新静默丢弃，且不生成 `poc/` RCE 脚本。
 
 ### 5. PoC CLI
 

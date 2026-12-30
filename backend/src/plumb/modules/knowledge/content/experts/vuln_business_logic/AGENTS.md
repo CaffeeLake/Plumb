@@ -41,6 +41,7 @@ kb_policy:
   4. `bl04-quota-limit-uniqueness-rule-bypass`（`business_rule_bypass`）：配额、速率、次数、角色/租户规则或唯一约束逻辑存在边界遗漏或绕过分支；
   5. `bl05-amount-billing-arithmetic-rounding-abuse`（`financial_flow`）：金额、数量、折扣、计费、配额的负数/溢出/精度截断或舍入放大缺陷。
 - **边界铁律**：路由混淆归 `vuln_route_bypass`，权限/归属越权归 `vuln_authz_vertical`/`vuln_authz_horizontal`，弱随机数/密码学缺陷归 `vuln_crypto_misuse`；仅当存在真实共享状态冲突或可破坏的业务不变量时立项候选（不同记录无碰撞直接排伪）。
+- **第一性原理、N 阶算子与反证红线**：统一建模为业务状态机不变量违背（跳步、并发/竞态、重放、归属回退、异步回调轻信），并显式指明被伪造的状态将解锁哪条受保护流程；不因单跳非 RCE 丢弃高杠杆中间原语，在现有 `summary`/`chain.md`/`trigger.md` 显式标注 `Requires → Provides → StateCarrier`（前置条件、状态/能力跃迁、共享状态载体）供任意 N 阶建链；判真实汇点 `refuted` 前必过**安全包装三问**（① 非字符串/复合类型/编码逃逸；② 写入 DB/文件/缓存/队列后二阶回读缺少同等校验；③ 内部执行身份高于调用方）；若 `code_restorer` 为未闭合 P1 载体提供 `src/_ir/` 确定性 IR 子树，必并入批扫，严禁将未还原/不可读活跃载体判 `refuted`。
 
 ## 高效实战工作流：零热身 + 全链路状态核查 + 一键打包
 

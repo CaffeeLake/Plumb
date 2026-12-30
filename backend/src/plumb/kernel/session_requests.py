@@ -101,10 +101,17 @@ EXPERT_ROLE_BUDGET_DEFAULTS: dict[str, dict[str, float | int | None]] = {
         'max_lab_ops': 100,
         'max_stagnation_turns': 10,
     },
+    'vuln_code_exec': {
+        'soft_timeout_s': 4200.0,
+        'timeout_s': 5400.0,
+        'max_tool_calls': 260,
+        'max_lab_ops': None,
+        'max_stagnation_turns': 10,
+    },
     'vuln_route_bypass': {
-        'soft_timeout_s': 2700.0,
-        'timeout_s': 3600.0,
-        'max_tool_calls': 200,
+        'soft_timeout_s': 4200.0,
+        'timeout_s': 5400.0,
+        'max_tool_calls': 260,
         'max_lab_ops': None,
         'max_stagnation_turns': 10,
     },
@@ -265,27 +272,82 @@ def attach_subagents_capability(
 
 
 def _session_subagents_enabled(kernel, session, request) -> bool:
-    if expert_subagents_enabled(request.session_dir):
-        return True
-    agents_file = os.path.join(request.session_dir, 'AGENTS.md')
-    if os.path.isfile(agents_file):
-        return False
+    from plumb.kernel.expert_policy import work_expert_flag_enabled
+
     stored_work = kernel._store.load_work_order(session.work_order_id) if session.work_order_id else None
-    if stored_work is None:
-        return False
-    expert_id = stored_work.record.expert_id
-    mount_report = getattr(kernel, 'mount_report', None)
-    if not callable(mount_report):
-        return False
-    try:
-        report = mount_report(task_id=session.task_id)
-    except Exception:
-        return False
-    entries = report.get('experts', ()) if isinstance(report, dict) else ()
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get('expert_id') == expert_id and entry.get('path'):
-            return expert_subagents_enabled(entry['path'])
-    return False
+    work = stored_work.record if stored_work is not None else None
+    return work_expert_flag_enabled(
+        kernel, kernel._store, work, 'subagents', session_dir=request.session_dir,
+    )
+
+
+def attach_expert_execution_capabilities(
+    kernel,
+    store,
+    session,
+    request: SessionRequest,
+    *,
+    work=None,
+    session_dir: str | None = None,
+) -> SessionRequest:
+    """Attach ``subagents`` and ``native_goal`` capabilities identically across runtime and preflight."""
+    from plumb.kernel.expert_policy import work_expert_flag_enabled
+    from plumb.kernel.goal_review import is_goal_review
+    from plumb.kernel.limited_report import request_for_work
+
+    if work is not None and (request_for_work(store, work) or is_goal_review(work)):
+        return request  # Frozen reporting cannot open a native research goal or subagents.
+    repair_or_review = bool(
+        session.repair_of_session_id
+        or (work is not None and (
+            work.exit_review_for
+            or getattr(work, 'acceptance_scope', 'research') == 'delivery_repair'
+            or work.expert_id.startswith('review_')
+            or work.research_stage.endswith(':challenge')
+        ))
+    )
+    supports_host_tools = bool(getattr(getattr(kernel, '_executor', None), 'supports_host_tools', False))
+    resumed_without_subagents = False
+    if not repair_or_review and work is not None and getattr(session, 'agent_id', None):
+        agent_row = store._repo.load('agents', session.agent_id)
+        saved_goal = (
+            ((agent_row[0].get('native_goals') or {}).get(work.work_order_id))
+            if agent_row and isinstance(agent_row[0], dict) else None
+        )
+        if (
+            isinstance(saved_goal, dict)
+            and saved_goal.get('action') == 'paused'
+            and saved_goal.get('cleanup_confirmed') is True
+            and isinstance(saved_goal.get('tool_contract'), dict)
+        ):
+            prior_cap = saved_goal['tool_contract'].get('capability_request') or {}
+            prior_feats = (prior_cap.get('features') or {}) if isinstance(prior_cap, dict) else {}
+            prior_req_feats = set(prior_feats.get('required') or ()) | set(prior_feats.get('optional') or ())
+            if 'subagents' not in prior_req_feats:
+                resumed_without_subagents = True
+    subagents_on = (
+        not repair_or_review
+        and not resumed_without_subagents
+        and work_expert_flag_enabled(kernel, store, work, 'subagents', session_dir=session_dir)
+    )
+    request = attach_subagents_capability(
+        request,
+        enabled=subagents_on,
+        supports_host_tools=supports_host_tools,
+        repair_or_review=repair_or_review,
+    )
+    default_goal_on = (
+        not repair_or_review
+        and work_expert_flag_enabled(kernel, store, work, 'native_goal', session_dir=session_dir)
+    )
+    return attach_native_goal(
+        store,
+        session,
+        request,
+        work=work,
+        default_enabled=default_goal_on,
+        supports_host_tools=supports_host_tools,
+    )
 
 
 def _attach_tools(kernel, session, request):
@@ -306,29 +368,9 @@ def _attach_tools(kernel, session, request):
         )
     stored_work = kernel._store.load_work_order(session.work_order_id) if session.work_order_id else None
     work = stored_work.record if stored_work is not None else None
-    from plumb.kernel.limited_report import request_for_work
-
-    from plumb.kernel.goal_review import is_goal_review
-
-    if work is not None and (request_for_work(kernel._store, work) or is_goal_review(work)):
-        return request  # Frozen reporting cannot open a native research goal or subagents.
-    repair_or_review = bool(
-        session.repair_of_session_id
-        or (work is not None and (
-            work.exit_review_for
-            or getattr(work, 'acceptance_scope', 'research') == 'delivery_repair'
-            or work.expert_id.startswith('review_')
-            or work.research_stage.endswith(':challenge')
-        ))
+    return attach_expert_execution_capabilities(
+        kernel, kernel._store, session, request, work=work, session_dir=request.session_dir,
     )
-    supports_host_tools = bool(getattr(getattr(kernel, '_executor', None), 'supports_host_tools', False))
-    request = attach_subagents_capability(
-        request,
-        enabled=(not repair_or_review and _session_subagents_enabled(kernel, session, request)),
-        supports_host_tools=supports_host_tools,
-        repair_or_review=repair_or_review,
-    )
-    return attach_native_goal(kernel._store, session, request, work=work)
 
 
 def _read_roots(directory, role, targets, authorized):

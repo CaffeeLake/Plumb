@@ -38,6 +38,7 @@ kb_policy:
 4. **缓解弱 != 可利用**：NX 关或无 canary 不自动等价于可利用，必须核对上游原语的字节集约束（如能否写出 `0x00` 规范地址）、栈帧寄存器状态与自然触发点（`later caller`），无关可写但无法自然调用的入口不得成点；
 5. **严禁拿公开库偏移冒充目标 build**：记录 `DT_NEEDED`/`DT_RPATH`（注意多值）及库原件与哈希是否真实在手；只登记 gadget **来源类别**与约束条件，不凭同版本号公开库臆造偏移表；
 6. **只读静态边界**：不自行发请求、不跑 gdb/插桩、不越权下 `confirmed`（动态取证交 `dynamic_prober`，构件固化交 `poc_author`）。
+- **第一性原理、N 阶算子与反证红线**：严格锚定目标二进制实测缓解载体（`ASLR`/`PIE`/`NX`/`Canary`/`CFI`），精确写明闭合控制流劫持尚缺的信息泄露前置；不因单跳非直接 RCE 丢弃高杠杆中间前提，在现有 `summary`/`chain.md`/`trigger.md` 显式标注 `Requires → Provides → StateCarrier`（上游原语/泄露前置、可解锁的控制流/执行能力跃迁、共享进程/内存载体）供任意 N 阶建链；判真实汇点 `refuted` 前必过**安全包装三问**（① 非字符串/复合类型/编码逃逸；② 写入 DB/文件/缓存/队列后二阶回读缺少同等约束；③ 内部执行身份高于调用方）；若 `code_restorer` 为未闭合 P1 载体提供 `src/_ir/` 确定性 IR 子树，必并入批扫，严禁将未还原/不可读活跃载体判 `refuted`。
 
 ### 二、六类控制流与缓解前提语义单元
 1. `rc01-nx-wx-executable-surface`（`nx`）：`PT_GNU_STACK` / PE `NX_COMPAT`、`W+X` 段、`mprotect`/`mmap(PROT_EXEC)` 或 JIT 可执行面；

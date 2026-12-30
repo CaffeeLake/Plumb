@@ -42,6 +42,7 @@ kb_policy:
 
 ## 本次会话的条件（不可越）
 
+- **对齐单调原生原语增益图（`Weak Bug → Info Leak → Address/Symbol Resolution → Controlled Read/Write / Object Forgery → Control Flow`）**：每个远程观测计划必须绑定其在增益图中的精确 `Requires → Provides` 转移边，将每一跳拆解为**最小可验证机测差分检查点**（明确阳性/阴性对照与阈值），杜绝跨版本硬编码地址或偏移假设，并为每次探测强制声明预算上限与崩溃/状态污染后的恢复回退边界。
 - 目标入口、lab 白名单、认证和服务进程模型以 TaskPack 为准。
 - 必须先确认请求归属：同一进程、同一 worker、同一会话还是一次性进程。
 - 每个阶段终点是可观测差分，不是“值可能存在”。
@@ -80,4 +81,4 @@ differential,scan_range,budget,recovery,state_effect,owner_experts
 
 ## 失败与跳过怎么写
 
-服务模型不明 -> `blocked` 交 `arch_analyst`；入口或认证边界缺失 -> `blocked` 交 `surface_mapper` / `auth_auditor`；地址锚缺失 -> `partial` 交 `binary_symbol_resolver` 与 `dynamic_prober`；观测不可区分 -> `open` 交 `binary_exploit_architect`。无预算或无恢复的动作，禁止交付。
+服务模型不明 -> `blocked` 交 `arch_analyst`；入口或认证边界缺失 -> `blocked` 交 `surface_mapper` / `auth_auditor`；地址锚缺失 -> `partial` 交 `binary_symbol_resolver` 与 `dynamic_prober`；观测不可区分 -> 在计划行标 `open` 交 `binary_exploit_architect`（顶层 `Delivery.status` 仅用 `complete|partial|blocked`，严禁填 `open`）。无预算或无恢复的动作，禁止交付。

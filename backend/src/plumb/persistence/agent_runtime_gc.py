@@ -377,7 +377,11 @@ def _agent_safety_block_reason(
         for goal_row in native_goals.values():
             if not isinstance(goal_row, dict):
                 continue
-            if 'cleanup_confirmed' in goal_row and goal_row.get('cleanup_confirmed') is not True:
+            if (
+                'cleanup_confirmed' in goal_row
+                and goal_row.get('cleanup_confirmed') is not True
+                and goal_row.get('recovery_cleanup_confirmed') is not True
+            ):
                 return 'native_goal_cleanup_unconfirmed'
             if not ignore_native_goals and goal_row.get('action') in ('paused', 'running'):
                 return 'active_or_paused_native_goal'

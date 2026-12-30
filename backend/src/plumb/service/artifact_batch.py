@@ -11,8 +11,17 @@ from plumb.kernel.artifact_staging import stage_artifact_batch
 
 
 def read_batch_plan(host, request, source):
-    data, _receipt = host.lab.receive_batch_plan(
-        request.task_id, source, context=host._owner(request), cancelled=request.is_cancelled)
+    from plumb.contracts.host_tools import grant_for
+    from plumb.service.local_session_lab import is_local_session_grant, local_receive_batch_plan
+
+    grant = grant_for(host.store, request.task_id)
+    if is_local_session_grant(grant):
+        data, _receipt = local_receive_batch_plan(
+            host, request, source, cancelled=request.is_cancelled,
+        )
+    else:
+        data, _receipt = host.lab.receive_batch_plan(
+            request.task_id, source, context=host._owner(request), cancelled=request.is_cancelled)
     try:
         plan = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -36,9 +45,19 @@ def receive_and_stage_batch(host, request, args, call_id, items):
                              'data_loader': (lambda source=path: source.read_bytes())})
 
         transfer_started = time.monotonic()
-        transfer = host.lab.receive_batch_files(
-            request.task_id, args['source'], items, receiver=receive,
-            context=host._owner(request), cancelled=request.is_cancelled)
+        from plumb.contracts.host_tools import grant_for
+        from plumb.service.local_session_lab import is_local_session_grant, local_receive_batch_files
+
+        grant = grant_for(host.store, request.task_id)
+        if is_local_session_grant(grant):
+            transfer = local_receive_batch_files(
+                host, request, args['source'], items, receiver=receive,
+                cancelled=request.is_cancelled,
+            )
+        else:
+            transfer = host.lab.receive_batch_files(
+                request.task_id, args['source'], items, receiver=receive,
+                context=host._owner(request), cancelled=request.is_cancelled)
         transfer_s = time.monotonic() - transfer_started
         if transfer.get('status') != 'succeeded':
             return {**transfer, 'artifact_refs': [], 'count': 0, 'bytes': 0,

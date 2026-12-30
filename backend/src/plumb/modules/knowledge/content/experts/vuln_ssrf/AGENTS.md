@@ -40,21 +40,19 @@ kb_policy:
   4. `ss04-non-http-scheme-file-protocol`（`scheme_file`）：整条 URL 可控且客户端支持 `file://`/`gopher://`/`dict://`/`ftp://`/`jar://` 等危险 scheme，或原始 TCP/UDP/LDAP/SMTP/Redis 套接字目标 Host 可控；
   5. `ss05-second-order-config-webhook-internal-service`（`internal_service`）：二阶/持久化可控目标 Host——经配置、DB、导入文件或管理项写入出站地址，由后台/定时/回调任务向内网或 `127.0.0.1` 发起请求；
   6. `ss06-cloud-metadata-and-origin-trust-reach`（`metadata_endpoint`）：可控出站 Host 未拦截云元数据段（`169.254.169.254`/Link-Local/Loopback），或借服务端本机/内网可信来源访问仅限内部可达的管理面。
-- **边界**：XXE 外部实体归 `vuln_xxe_xml`，入站 HTTP 走私归 `vuln_http_protocol`，登录态/admin 仅记 `auth_precondition` 不筛除候选。
+- **边界与 N 阶算子标注**：XXE 归 `vuln_xxe_xml`，入站 HTTP 走私归 `vuln_http_protocol`，登录态/admin 仅记 `auth_precondition` 不筛除候选；在 `summary`/链描述中标明 `Requires → Provides → StateCarrier`（前置条件、可达网络作用域/`internal_trust_surface` 与响应回显能力、承载介质），供下游 `chain_analyst` 接入任意 N 阶链；判 `refuted` 前必过**安全包装三问**（非常规编码/解析差逃逸、配置持久化二阶回读、内部执行身份落差）；若存在 `src/_ir/` 确定性 IR 副树同步纳入批扫，不可读载体禁判 `refuted`。
 
 ## 高效实战工作流：零热身 + 全链路校验追踪 + 一键打包
 
-0. **零热身纪律**：开局仅读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次，禁通读无关长文档；**注意 `plumb_lab_read` 只支持 `path`/`offset`/`limit`（禁传 `query`）**。
-1. **批探查 + 全链路三层校验追踪（`plumb_lab_run <= 12` 次、`plumb_lab_read <= 12` 次）**：
-   - **脚本 1（跨语言出站客户端全局快筛，1–2 轮）**：直读还原源码树与配置，一次扫全出站客户端与协议调用（Java `HttpURLConnection`/`HttpClient`/`RestTemplate`/`WebClient`/`URL.openStream`/CXF/Axis/WSDL 拉取、Go `http.Client`/`net.Dial`、Python `requests`/`urllib`/`httpx`、Node `fetch`/`axios`/`http.request`、PHP `curl_exec`/`file_get_contents`、.NET `HttpClient`/`WebRequest`、原语 Socket 等），筛出**目标 Host/URL 疑似来自外部或可写配置**的调用点，摘要写 `work/probe_summary.txt`；
-   - **脚本 2（参数入口→出站 Host 构造全链路核查，2–5 轮）**：对 Top 1–3 高危点**从请求入口追到出站构造点完整链路**，逐一核实：① **是否真正控制 Host/域名**（仅控 path/query 直接判 `refuted` 排除）；② **全局/表单/业务层 URL 校验**（白名单 vs 黑名单、是否解析后比对规范 IP/A+AAAA、是否有绕过）；③ **重定向与协议面**（是否显式关闭自动重定向、客户端支持的 scheme 集合）；在 `chain.md` 的 `sanitizer_or_bypass` 写明三层具体类与行号，禁泛写 `none observed`！写 `work/triage_pack.txt` 读完。
-2. **机检与引用规则**：
-   - `class_state` 仅 7 值：`url_fetch`/`dns_rebinding`/`redirect_follow`/`scheme_file`/`internal_service`/`metadata_endpoint`/`other`；前 6 态禁配 `not_applicable`，凡 `not_applicable` **必须**用 `class_state="other"` + 具体排除理由；
-   - **`evidence_refs` 铁律**：只能填本工单真实回执 ID（`host-observation-*`/`input-*`），**严禁填裸文件路径或 `file:line`**！
-3. **脚本 3 一键打包**：写 `work/audit_draft.json`，用 `plumb_lab_stage_capability(path="common/scripts/package_static_audit.py")` 运行打包器生成产物并一次批量提交（`out/artifact_batch_plan.json`）；跨类不变性只引 `cross_class_integrity.evidence_id`。
+0. **零热身**：开局仅读 `taskpack.json`（取冻结基线）与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次；`plumb_lab_read` 只支持 `path`/`offset`/`limit`（禁 `query`）。
+1. **批探查 + 三层校验追踪（`plumb_lab_run <= 12`、`plumb_lab_read <= 12`）**：
+   - **脚本 1（出站客户端全局快筛，1–2 轮）**：直读还原源码树（含 `src/_ir/` 确定性 IR 副树）与配置，一次扫全出站调用（Java `HttpURLConnection`/`HttpClient`/`RestTemplate`/`WebClient`/`URL.openStream`/WSDL、Go `http.Client`/`net.Dial`、Python `requests`/`urllib`/`httpx`、Node `fetch`/`axios`/`http.request`、PHP `curl_exec`/`file_get_contents`、.NET `HttpClient`/`WebRequest`、原语 Socket），筛出目标 Host/URL 疑似可控的调用点写 `work/probe_summary.txt`；
+   - **脚本 2（入口→Host 构造全链路核查，2–5 轮）**：对 Top 1–3 高危点追完整链路，核实：① **是否真控 Host/域名**（仅控 path/query 判 `refuted`）；② **全局/表单/业务三层 URL 校验**（白名单 vs 黑名单、是否解析规范 IP/A+AAAA、绕过面）；③ **重定向与 scheme 面**；在 `chain.md` 的 `sanitizer_or_bypass` 写明三层类与行号，禁泛写 `none observed`！写 `work/triage_pack.txt` 读完。
+2. **机检规则**：`class_state` 仅 7 值（`url_fetch`/`dns_rebinding`/`redirect_follow`/`scheme_file`/`internal_service`/`metadata_endpoint`/`other`），前 6 态禁配 `not_applicable`（`not_applicable` 必设 `other` + 排除理由）；`evidence_refs` 只填回执 ID（`host-observation-*`/`input-*`），禁裸路径。
+3. **脚本 3 一键打包**：写 `work/audit_draft.json`，运行 `common/scripts/package_static_audit.py` 生成产物并经 `out/artifact_batch_plan.json` 批量提交；跨类不变性引 `cross_class_integrity.evidence_id`。
 
-## 输入 / 输出与 Delivery 纪律（契约不变）
+## 输入 / 输出与 Delivery 纪律
 
 - 产物写 `out-{session_id}/`：`analysis_report.md`、`coverage_matrix.csv`、`coverage_reconciliation.json` 及候选 `points/<point_id>/` 六件套；`findings.kind=vuln-ssrf`。
-- 最终回复仅输出单个合法紧凑 delivery/v2 JSON（12 固定顶层键齐全，`artifacts: []`，`artifact_refs: [...]`，`material_dependencies: []`，`exit_gate_coverage[].gate_id` 写 `gate-vuln_ssrf`）。
-- 存在未闭合单元时 `analysis_report.md` 写 `full_analysis_status=partial` 并登记 `gaps`/`open_items`；6 单元产物暂存完毕后**顶层 `Delivery.status` 填 `"complete"`，`g1`/`gz` 报 `met`（无候选时 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`**；禁自封 `achieved`。
+- 最终回复仅输出紧凑 delivery/v2 JSON（12 固定键、`artifacts: []`、`artifact_refs: [...]`、`material_dependencies: []`、`gate_id="gate-vuln_ssrf"`）。
+- 未闭合单元在报告写 `full_analysis_status=partial` 并记 `gaps`/`open_items`；6 单元暂存完后**顶层 `Delivery.status="complete"`，`g1`/`gz` 报 `met`（无候选 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`**；禁自封 `achieved`。

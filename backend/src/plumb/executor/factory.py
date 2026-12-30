@@ -3,10 +3,11 @@
 import os
 
 from plumb.executor.codex import CodexExecutor
+from plumb.runtime_env import scoped_runtime_env
 
 
-def configured_executor(*, default='exec'):
-    transport = os.environ.get('PLUMB_CODEX_TRANSPORT', default)
+def configured_executor(*, default='app-server', transport=None):
+    transport = transport if transport is not None else os.environ.get('PLUMB_CODEX_TRANSPORT', default)
     executable = os.environ.get('PLUMB_CODEX_EXECUTABLE', 'codex')
     if transport == 'exec':
         return CodexExecutor(executable=executable)
@@ -18,8 +19,9 @@ def configured_executor(*, default='exec'):
     raise ValueError('PLUMB_CODEX_TRANSPORT must be exec or app-server.')
 
 
+@scoped_runtime_env()
 def check_configured_executor(*, profile, dynamic_tools=None, documentation_search=False,
-                              default='exec', workspace=None, workflow='adaptive'):
+                              default='app-server', workspace=None, workflow='adaptive'):
     """Explicit user-invoked self-check; never called by task retry or normal factory startup."""
     from plumb.executor.capability_probe import probe_capabilities
     from plumb.executor.capability_cli import configured_probe_options

@@ -67,11 +67,21 @@ def runtime_text(frame):
             'completed': 'Model reply turn finished; delivery & Goal verdicts come from task reports.',
             'failed': 'Model execution failed.',
             'interrupted': 'Model turn interrupted.',
+            'Native goal: active': 'Expert multi-turn continuation active.',
+            'Native goal: paused': 'Expert multi-turn continuation on hold (turn transition or checkpoint).',
+            'Native goal: cleared': 'Expert multi-turn continuation finished.',
+            'Native goal stage: packaging': 'Stage 2: Pre-finalization packaging window active.',
+            'Native goal stage: delivery': 'Stage 3: Final structured Delivery submission active.',
         }
         return labels_en.get(text, text)
     labels = {'inProgress': '本轮模型正在回复。',
               'completed': '本轮模型回复已结束；交付与目标验收以任务报告为准。',
-              'failed': '本轮模型执行失败。', 'interrupted': '本轮模型已中断。'}
+              'failed': '本轮模型执行失败。', 'interrupted': '本轮模型已中断。',
+              'Native goal: active': '专家多轮连续推进已开启。',
+              'Native goal: paused': '专家多轮自动续轮已挂起（阶段切换或断点保护）。',
+              'Native goal: cleared': '专家多轮连续推进已结束。',
+              'Native goal stage: packaging': '阶段 2：已进入预打包收敛窗口。',
+              'Native goal stage: delivery': '阶段 3：已进入最终结构化交付提交轮。'}
     return labels.get(text, text)
 
 
@@ -629,6 +639,16 @@ def _execution_issues(report, *, details=False):
             phase = tr('结果结算落库', 'result settlement')
         elif raw_phase == 'preparation':
             phase = tr('启动准备落库', 'session preparation')
+        elif raw_phase == 'native-goal/packaging':
+            phase = tr('预打包收敛阶段', 'pre-finalization packaging')
+        elif raw_phase == 'native-goal/delivery':
+            phase = tr('结构化交付提交阶段', 'delivery finalization')
+        elif raw_phase == 'native-goal/stream':
+            phase = tr('多轮研究流式推进', 'multi-turn research stream')
+        elif raw_phase.startswith('thread/goal/'):
+            phase = tr('多轮目标状态同步', 'multi-turn goal control')
+        elif raw_phase == 'thread/fork':
+            phase = tr('子代理线程派生', 'subagent thread fork')
         else:
             phase = raw_phase
         if failure.get('error_kind') == 'provider_rate_limit':
@@ -639,9 +659,15 @@ def _execution_issues(report, *, details=False):
         identity = f' · {failure["session_id"]}' if details else ''
         tr_reason = translate_system_text(failure['reason'])
         reason = tr_reason if details else public_excerpt(tr_reason)
+        raw_hint = failure.get('remediation_hint')
+        hint_suffix = ''
+        if isinstance(raw_hint, str) and raw_hint.strip():
+            tr_hint = translate_system_text(raw_hint.strip())
+            if tr_hint not in reason:
+                hint_suffix = tr(f'\n  建议：{tr_hint}', f'\n  Remediation: {tr_hint}')
         rows.append(tr(
-            f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}',
-            f'- {owner}{identity} · {phase}: {state}.\n  Reason: {reason}',
+            f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}{hint_suffix}',
+            f'- {owner}{identity} · {phase}: {state}.\n  Reason: {reason}{hint_suffix}',
         ))
     return [tr('执行故障与恢复：\n\n', 'Execution faults & recovery:\n\n') + '\n'.join(rows)]
 
@@ -1412,13 +1438,17 @@ def tool_name(item):
     name = item.get('tool') or item.get('name') or item['type']
     labels_zh = {
         'plumb_lab_material': '读取安装包', 'plumb_lab_read': '读取远程文件',
-        'plumb_lab_inspect': '检查远程目录', 'plumb_lab_run': '执行 SSH 命令',
+        'plumb_lab_inspect': '检查远程目录', 'plumb_lab_run': '执行实验命令',
         'plumb_lab_prepare': '准备运行环境', 'plumb_lab_upload': '上传研究材料',
-        'plumb_lab_verify': '检查服务就绪', 'plumb_environment_record': '记录环境进度',
+        'plumb_lab_verify': '检查服务就绪', 'plumb_lab_stage_capability': '下发内置分析脚本',
+        'plumb_environment_record': '记录环境进度',
         'plumb_docs_read': '读取安装资料', 'dynamicToolCall': '工具调用',
         'plumb_observations': '检索已有观测',
         'plumb_session_read': '读取本会话材料',
-        'plumb_artifact_submit': '暂存交付文件', 'plumb_prerequisite_request': '申请前置准备',
+        'plumb_artifact_submit': '暂存交付文件', 'plumb_artifact_submit_batch': '批量暂存交付文件',
+        'plumb_subagent_spawn': '派发分片子代理', 'plumb_subagent_wait': '等待子代理结果',
+        'plumb_subagent_list': '查询子代理状态', 'plumb_subagent_stop': '终止分片子代理',
+        'plumb_prerequisite_request': '申请前置准备',
         'plumb_prerequisite_execute': '执行前置准备',
         'plumb_dialogue_assess': '评估消息意图',
         'commandExecution': '执行命令', 'fileChange': '更新文件',
@@ -1427,11 +1457,15 @@ def tool_name(item):
         'plumb_lab_material': 'Read archive material', 'plumb_lab_read': 'Read remote file',
         'plumb_lab_inspect': 'Inspect remote dir', 'plumb_lab_run': 'Run lab command',
         'plumb_lab_prepare': 'Prepare lab runtime', 'plumb_lab_upload': 'Upload material',
-        'plumb_lab_verify': 'Verify service readiness', 'plumb_environment_record': 'Record env progress',
+        'plumb_lab_verify': 'Verify service readiness', 'plumb_lab_stage_capability': 'Stage capability script',
+        'plumb_environment_record': 'Record env progress',
         'plumb_docs_read': 'Read setup docs', 'dynamicToolCall': 'Tool call',
         'plumb_observations': 'Query observations',
         'plumb_session_read': 'Read session material',
-        'plumb_artifact_submit': 'Stage delivery file', 'plumb_prerequisite_request': 'Request prerequisite',
+        'plumb_artifact_submit': 'Stage delivery file', 'plumb_artifact_submit_batch': 'Batch-stage delivery files',
+        'plumb_subagent_spawn': 'Spawn shard subagent', 'plumb_subagent_wait': 'Wait for subagent',
+        'plumb_subagent_list': 'List subagents', 'plumb_subagent_stop': 'Stop subagent',
+        'plumb_prerequisite_request': 'Request prerequisite',
         'plumb_prerequisite_execute': 'Execute prerequisite',
         'plumb_dialogue_assess': 'Assess operator intent',
         'commandExecution': 'Execute command', 'fileChange': 'Update file',

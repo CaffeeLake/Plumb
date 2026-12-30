@@ -24,4 +24,4 @@ validity: {as_of: "2026-12-21", review_by: "2027-06-21"}
 ## 正文
 
 1. **五段并发流水线**：`inventory`（递归展开全 `ExtractedTree` 至不动点并按魔数分类）→ `select`（SHA-256 全局去重 + 排除 `standard_runtime_out_of_scope` + P1→P2→P3 分级）→ `restore`（多核并发反编译/解包/符号提取）→ `coverage`（按 `restoration-coverage/v3` 计算真分母闭合计数，**不为普通成功单元生成一行**大表）→ `handoff`（仅暂存 `location.json`）。
-2. **脚本定位**：`docs/scripts/parallel_restore.py` 是多核递归拆包与去重并发的参考基线；遇到特殊嵌套格式、加密/混淆包装或特定语言栈时，专家可在 `$PLUMB_SESSION_WORK/` 基于该脚本自编增强脚本确保全量反编译。
+2. **脚本、按需取工具与保真阶梯**：`docs/scripts/parallel_restore.py` 是多核递归拆包与去重并发的参考基线；遇到新版本字节码、特殊嵌套格式或原生栈缺少适配工具时，专家应优先探测实验机与目标运行态可用解析器，并**允许从官方源按需下载成熟开源还原工具至 `$PLUMB_SESSION_WORK/tools/`**，基于参考脚本在 `$PLUMB_SESSION_WORK/` 自编增强脚本完成 Tier-1 源码还原；仅当联网受限或尚无成熟工具支持导致 P1 主栈坍塌时，降级落盘 `src/_ir/` 确定性结构化 IR（`# DETERMINISTIC_IR_NOT_SOURCE_TEXT`，严禁计入 `restored` 计数，亦禁 LLM 臆造伪源码）。

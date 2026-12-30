@@ -6,6 +6,7 @@ import json
 import math
 import time
 
+from plumb.contracts.callable_compat import supports_kwarg
 from plumb.executor.app_server import (
     ProtocolTimeout, TIMELY_COMPLETION_DRAIN_SECONDS, _Runtime, _Cancelled, _TimedOut,
 )
@@ -13,8 +14,13 @@ from plumb.executor.codex import CodexError, _parse_events, _schema_directive
 from plumb.executor.output_schema import resolve_wire_output_schema
 from plumb.executor.base import ExecutorError
 from plumb.executor.host_calls import (
+    DEFAULT_PACKAGING_GRACE_S,
     FINALIZATION_STAGING_TOOLS,
     MAX_FINALIZATION_STAGING_CALLS,
+    MAX_PACKAGING_LAB_CALLS,
+    MAX_PACKAGING_TOTAL_CALLS,
+    PACKAGING_ALLOWED_TOOLS,
+    SUBAGENT_HARVEST_TOOLS,
     answer_tool,
 )
 from plumb.executor.session_lease import (
@@ -48,33 +54,60 @@ FINAL_INSTRUCTIONS = (
     'The host has stopped native continuation for this attempt. Produce the final Delivery '
     'using the current taskpack and evidence already obtained in this thread. This is an '
     'explicit submission turn, not permission to continue research. Do not call research tools, '
-    'change the goal, or claim acceptance. If you already wrote output files under PLUMB_SESSION_OUT '
-    'that have not yet been staged for this delivery, you may invoke plumb_artifact_submit or '
-    'plumb_artifact_submit_batch (bounded allowance) to stage them before returning the final JSON. '
+    'change the goal, or claim acceptance. If you ALREADY staged your output files earlier in '
+    'this session via plumb_artifact_submit_batch or plumb_artifact_submit, do NOT re-stage the '
+    'same unchanged files; directly reference those exact staged-artifact-* IDs (one per unique '
+    'relative_path) in artifact_refs and emit the final JSON immediately. Otherwise, if you '
+    'already wrote output files under PLUMB_SESSION_OUT that have not yet been staged for this '
+    'delivery, you may invoke plumb_artifact_submit or plumb_artifact_submit_batch (bounded '
+    'allowance) to stage them before returning the final JSON. '
     'Preserve unresolved criteria and concrete open_items; '
     'do not fabricate missing evidence or describe host finalization as proof of a blocker. '
     'Use the original criterion IDs and return the complete supplied output contract.'
 )
 
+PACKAGING_INSTRUCTIONS = (
+    'Host pre-finalization packaging window: research slice budget has been reached and open-ended '
+    'probing/spawning new subagents are now stopped. Do NOT start new exploration, spawn new '
+    'subagents (plumb_subagent_spawn), or submit prerequisite requests (you may still harvest '
+    'already-completed/interrupted subagent results via plumb_subagent_list / plumb_subagent_wait). '
+    'Use your already-collected findings under PLUMB_SESSION_WORK ($W) to complete '
+    'packaging and preflight immediately within this bounded turn:\n'
+    '1. Synthesize your draft JSON in $W from completed shards/observations (for static audit '
+    'coverage_matrix.csv, mark any unfinished units truthfully as result="unresolved" and '
+    'class_state="other" with matching reconciliation gaps and open_items; never write '
+    'condition_blocked in static audit matrices).\n'
+    '2. Stage packaging/checker scripts via plumb_lab_stage_capability and run packaging + preflight '
+    'into PLUMB_SESSION_OUT via plumb_lab_run (strictly bounded packaging allowance).\n'
+    '3. Stage all required deliverables in PLUMB_SESSION_OUT via plumb_artifact_submit_batch (or '
+    'plumb_artifact_submit), then finish this turn so the host can collect your final Delivery JSON.'
+)
+
 SLICE_BUDGET_FINAL_NOTE = (
     '\n\nHost slice-budget finalization: this work order reached its per-work-order execution-slice, '
     'tool-call, or lab-op guardrail. Stop probing immediately, stage any already-written deliverables '
-    'in PLUMB_SESSION_OUT via plumb_artifact_submit_batch or plumb_artifact_submit (bounded staging '
-    'allowance remains available), and submit your final structured Delivery JSON now using '
-    'already-observed evidence. If the required control-plane deliverables are already written and '
-    'staged (including reproduced positive findings or truthful condition_blocked/untested records '
-    'for remaining micro-batch points), set status="complete" (or "partial" with concrete open_items '
-    'for untested scope) — do NOT set status="blocked" merely because the slice ended before testing '
-    'remaining points or because plumb_lab_run is disabled during finalization (host L0 validation '
-    'verifies staged JSON automatically). Only use status="blocked" when the authorized target '
-    'instance itself was unreachable/invalid or no required deliverable exists.'
+    'in PLUMB_SESSION_OUT via plumb_artifact_submit_batch or plumb_artifact_submit if not already '
+    'staged (bounded staging allowance remains available; do NOT re-stage already-staged unchanged '
+    'files), and submit your final structured Delivery JSON now using already-observed evidence. '
+    'If the required control-plane deliverables are already written and staged (for static audit '
+    'matrices, unfinished units must use result="unresolved" and class_state="other" with '
+    'reconciliation gaps, never condition_blocked; for dynamic verification, use reproduced positive '
+    'findings or truthful condition_blocked/untested records), set top-level status="complete" '
+    '(or "partial" for non-static contracts when required scope remains open) — do NOT set '
+    'status="partial" or "blocked" on a packaged static audit bundle merely because the slice ended '
+    'before testing remaining units or because plumb_lab_run is disabled during finalization (host L0 '
+    'validation verifies staged JSON automatically). Only use status="blocked" when the authorized '
+    'target instance or core source itself was unreachable/invalid or no required deliverable exists.'
 )
 
 STAGNATION_FINAL_NOTE = (
     '\n\nHost stagnation finalization: consecutive research turns produced only failures or '
     'repeated errors with zero new evidence progress. Stop retrying failing commands and submit '
-    'your final structured Delivery JSON now using already-observed evidence; mark stalled or '
-    'blocked checks truthfully as condition_blocked, inconclusive, or partial with concrete open_items.'
+    'your final structured Delivery JSON now using already-observed evidence; for static audit '
+    'bundles with packaged deliverables set top-level status="complete" and mark unclosed units as '
+    'result="unresolved" (class_state="other", never condition_blocked) with concrete reconciliation '
+    'gaps and open_items; for dynamic/other contracts mark stalled checks truthfully as '
+    'condition_blocked, inconclusive, or partial with concrete open_items.'
 )
 
 
@@ -92,8 +125,7 @@ class NativeGoalRuntime(_Runtime):
                  output_schema_mode=None):
         self.objective = dict(request.capability_request.features.parameters).get('native_goal_objective')
         if (request.role != 'expert' or request.tool_profile != 'structured'
-                or request.output_schema is None
-                or 'subagents' in request.capability_request.features.required):
+                or request.output_schema is None):
             raise CodexError(
                 'Native goals require an explicit structured author expert.',
                 diagnostics={
@@ -117,17 +149,18 @@ class NativeGoalRuntime(_Runtime):
             )
         self.resume_binding = request.native_goal_resume
         self.previous_thread_id = request.thread_id
-        if self.resume_binding:
-            self._validate_binding(request)
-        else:
+        if not self.resume_binding:
             request = replace(request, thread_id=None, prior_tool_contract=None)
         # Automatic turns inherit the thread cwd, so bind it to this attempt before activation.
         request = replace(request, agent_dir=request.session_dir)
-        super().__init__(transport, request, model, policy, enable_native_subagents=False,
+        super().__init__(transport, request, model, policy,
+                         enable_native_subagents=enable_native_subagents,
                          output_schema_mode=output_schema_mode)
-        self.state = NativeGoalState(request)
+        if self.resume_binding:
+            self._validate_binding(self.request)
+        self.state = NativeGoalState(self.request)
         self.goal_control = NativeGoalControl(self)
-        self.quiescing, self.finalizing, self.cleaning = True, False, False
+        self.quiescing, self.packaging, self.finalizing, self.cleaning = True, False, False, False
         self.cancel_observed = False
         self.checked_completions = 0
         self.finalization_reason = None
@@ -161,7 +194,17 @@ class NativeGoalRuntime(_Runtime):
         self._closed_stopped = None
         self._usage_finalized_key = None
         self.finalization_staging_calls = 0
+        self.packaging_staging_calls = 0
+        self.successful_staging_calls = 0
         self._finalization_grace_applied = False
+        self.packaging_deadline = None
+        self.packaging_budget_s = None
+        self.packaging_tool_calls = 0
+        self.packaging_lab_calls = 0
+        self._packaging_grace_used = False
+        self._slice_budget_precutoff_observed = False
+        self._consecutive_control_turns = 0
+        self._needs_continuation_nudge_after = None
 
     def _validate_binding(self, request):
         binding = self.resume_binding
@@ -199,14 +242,19 @@ class NativeGoalRuntime(_Runtime):
         self.started_at = time.monotonic()
         self._lease_started_at = self.started_at
         self.soft_deadline = self.started_at + self.soft_timeout_s if self.soft_timeout_s is not None else None
-        self._submit_turn(prompt + RESEARCH_INSTRUCTIONS + '\nCandidate Delivery schema (only '
-                          'submit when ready; interim research progress may be prose):\n'
-                          + json.dumps(self.request.output_schema, ensure_ascii=False))
+        self._submit_turn(
+            prompt + RESEARCH_INSTRUCTIONS + '\nCandidate Delivery schema (only '
+            'submit when ready; interim research progress may be prose):\n'
+            + json.dumps(self.request.output_schema, ensure_ascii=False),
+            include_input_items=True,
+        )
         reason = self._research_reason()
         if reason is None:
             self.goal_control.set('active')
             self._drain_tools()
             reason = self._await_research()
+        if self._needs_packaging_grace(reason):
+            self._run_packaging_grace(reason)
         self._finalize_delivery(reason)
         return self._await_delivery()
 
@@ -222,9 +270,12 @@ class NativeGoalRuntime(_Runtime):
                                 'tokens_used': goal.get('tokensUsed'),
                                 'time_used_seconds': goal.get('timeUsedSeconds')})
 
-    def _submit_turn(self, prompt):
+    def _submit_turn(self, prompt, *, include_input_items: bool = False):
+        input_list = [{'type': 'text', 'text': prompt}]
+        if include_input_items:
+            input_list.extend(self.request.input_items)
         params = {'threadId': self.state.thread_id,
-                  'input': [{'type': 'text', 'text': prompt}, *self.request.input_items],
+                  'input': input_list,
                   'cwd': self.request.session_dir, 'permissions': 'plumb',
                   'approvalPolicy': 'never', 'runtimeWorkspaceRoots': []}
         if self.finalizing:
@@ -252,6 +303,8 @@ class NativeGoalRuntime(_Runtime):
         if not turn_id:
             return
         body = output if isinstance(output, dict) else {'raw': str(output)}
+        if body.get('error_code') in ('slice_budget_exhausted', 'session_budget_cutoff'):
+            self._slice_budget_precutoff_observed = True
         status = str(body.get('status') or '').strip().lower()
         exit_code = body.get('exit_code')
         command_failed = (
@@ -316,6 +369,8 @@ class NativeGoalRuntime(_Runtime):
 
     def _slice_budget_reason(self) -> str | None:
         now = time.monotonic()
+        if getattr(self, '_slice_budget_precutoff_observed', False):
+            return 'host_slice_budget_finalization'
         if self.soft_deadline is not None and now >= self.soft_deadline:
             if not maybe_extend_session_lease(self, trigger='soft_timeout', now=now):
                 return 'host_slice_budget_finalization'
@@ -326,6 +381,17 @@ class NativeGoalRuntime(_Runtime):
             if not maybe_extend_session_lease(self, trigger='tool_budget', now=now):
                 return 'host_slice_budget_finalization'
         return None
+
+    def _is_control_reply_only_turn(self, turn_id: str) -> bool:
+        from plumb.executor.agent_text import _is_phase_report
+
+        turn = self.state.turns[turn_id]
+        turn.select_answer()
+        has_phase_report = bool(getattr(turn, 'interim_items', None)) or any(
+            _is_phase_report(item) for item in getattr(turn, 'answer_items', {}).values()
+        )
+        was_steered = turn_id in getattr(self, 'steered_turn_ids', ())
+        return has_phase_report or was_steered
 
     def _research_reason(self):
         goal = self.state.goal
@@ -339,7 +405,13 @@ class NativeGoalRuntime(_Runtime):
             if self.state.delivery_candidate(identifier):
                 return 'candidate_delivery'
             if not self.state.tools[identifier]:
+                if self._is_control_reply_only_turn(identifier) and getattr(self, '_consecutive_control_turns', 0) < 1:
+                    self._consecutive_control_turns = getattr(self, '_consecutive_control_turns', 0) + 1
+                    self._needs_continuation_nudge_after = time.monotonic() + 2.0
+                    continue
                 return 'host_no_progress_finalization'
+            self._consecutive_control_turns = 0
+            self._needs_continuation_nudge_after = None
             if self._turn_is_stagnant(identifier):
                 self._consecutive_all_failed_turns += 1
                 # Distinguish iterative troubleshooting/boot polling (distinct error signatures
@@ -386,6 +458,35 @@ class NativeGoalRuntime(_Runtime):
                 raise _TimedOut()
             if self.state.goal and self.state.goal['status'] == 'paused' and not self.state.active_turns():
                 return 'native_goal_paused'
+            if self.state.active_turns():
+                self._needs_continuation_nudge_after = None
+            elif (
+                self._needs_continuation_nudge_after is not None
+                and time.monotonic() >= self._needs_continuation_nudge_after
+                and self.state.goal
+                and self.state.goal.get('status') == 'active'
+            ):
+                self._needs_continuation_nudge_after = None
+                while self._poll(defer_tools=True, nowait=True):
+                    pass
+                if (
+                    not self.state.active_turns()
+                    and self.checked_completions >= len(self.state.completed_turns)
+                    and self.state.goal
+                    and self.state.goal.get('status') == 'active'
+                ):
+                    # Pause active goal auto-continuation before submitting an explicit nudge turn
+                    # so an in-flight auto-started turn can never collide with turn/start.
+                    self.goal_control.set('paused')
+                    while self._poll(defer_tools=True, nowait=True):
+                        pass
+                    if not self.state.active_turns():
+                        self.quiescing = False
+                        self._submit_turn('Continue the authorized research workflow from your current progress.')
+                    if self.state.goal and self.state.goal.get('status') == 'paused':
+                        self.goal_control.set('active')
+                        self.quiescing = False
+                continue
             self._steer()
             self._drain_tools()
             self.phase = 'native-goal/stream'
@@ -394,9 +495,143 @@ class NativeGoalRuntime(_Runtime):
             self._drain_poll_batch(stop_condition=lambda: (
                 self.checked_completions < len(self.state.completed_turns)
                 or self._slice_budget_reason() is not None
+                or (
+                    self._needs_continuation_nudge_after is not None
+                    and time.monotonic() >= self._needs_continuation_nudge_after
+                )
                 or (self.state.goal is not None and self.state.goal.get('status') != 'active')
                 or (self.state.goal_observed and self.state.goal is None)
             ))
+
+    def _needs_packaging_grace(self, reason: str) -> bool:
+        if getattr(self, '_packaging_grace_used', False):
+            return False
+        precutoff = bool(getattr(self, '_slice_budget_precutoff_observed', False))
+        if reason not in ('host_slice_budget_finalization', 'host_stagnation_finalization') and not precutoff:
+            return False
+        if int(getattr(self, 'successful_staging_calls', 0)) > 0:
+            return False
+        declared = {
+            spec.get('name') for spec in self.request.dynamic_tools if isinstance(spec, dict)
+        }
+        runner = getattr(self, 'subagent_runner', None)
+        has_children = runner is not None and bool(runner.children)
+        if 'plumb_lab_run' not in declared and not (has_children and bool(declared & FINALIZATION_STAGING_TOOLS)):
+            return False
+        has_work = bool(
+            any(
+                any(item.get('success') for item in outcomes)
+                for outcomes in getattr(self, '_turn_tool_outcomes', {}).values()
+            )
+            or has_children
+            or precutoff
+        )
+        return has_work
+
+    def _run_packaging_grace(self, reason: str) -> None:
+        self._packaging_grace_used = True
+        self.steering.abort('packaging')
+        base_budget = float(getattr(self.request, 'timeout_s', None) or DEFAULT_PACKAGING_GRACE_S)
+        pkg_grace = (
+            DEFAULT_PACKAGING_GRACE_S if base_budget >= 600.0
+            else max(5.0, min(DEFAULT_PACKAGING_GRACE_S, base_budget * 0.35))
+        )
+        fin_reserve = (
+            DEFAULT_FINALIZATION_GRACE_S if base_budget >= 300.0
+            else max(1.0, min(DEFAULT_FINALIZATION_GRACE_S, base_budget * 0.5))
+        )
+        if self.deadline is not None:
+            self.deadline = max(self.deadline, time.monotonic() + pkg_grace + fin_reserve + 20.0)
+        self.last_turn_activity = time.monotonic()
+
+        stop_tag = (
+            'parent_slice_soft_deadline'
+            if (reason == 'host_slice_budget_finalization' or getattr(self, '_slice_budget_precutoff_observed', False))
+            else 'host_packaging_transition'
+        )
+        if getattr(self.goal_control, 'created', False) and self.state.active_turns():
+            self._drain_active_turns_before_interrupt()
+        if supports_kwarg(self.goal_control.pause_and_stop, 'stop_reason'):
+            self.goal_control.pause_and_stop(stop_reason=stop_tag)
+        else:
+            self.goal_control.pause_and_stop()
+
+        # If the drained active turn just staged deliverables and emitted a valid candidate_delivery,
+        # skip Stage 2 packaging and advance directly to Stage 3 Delivery verification.
+        if int(getattr(self, 'successful_staging_calls', 0)) > 0 and any(
+            self.state.delivery_candidate(tid) for tid in self.state.completed_turns
+        ):
+            return
+
+        # Stamp packaging_deadline AFTER drain/interrupt so teardown latency never steals from pkg_grace.
+        now = time.monotonic()
+        if self.deadline is not None:
+            self.deadline = max(self.deadline, now + pkg_grace + fin_reserve)
+        self.packaging_budget_s = pkg_grace
+        self.packaging_deadline = now + pkg_grace
+        self.last_turn_activity = now
+
+        self.quiescing = False
+        self.packaging = True
+        self.state.stage = 'packaging'
+        self.state.publisher.emit('status', 'Native goal stage: packaging', native_goal=True)
+        self.transport.publish({
+            'phase': 'native-goal-packaging',
+            'thread_id': self.state.thread_id,
+            'reason': reason,
+            'packaging_budget_s': pkg_grace,
+        })
+        try:
+            self._submit_turn(PACKAGING_INSTRUCTIONS)
+            pkg_turn_id = self.state.turn_id
+            self._drain_tools()
+            while self.state.turns[pkg_turn_id].completed is None:
+                if self._cancelled():
+                    raise _Cancelled()
+                quota_spin = (
+                    self.packaging_tool_calls > MAX_PACKAGING_TOTAL_CALLS + 4
+                    or self.packaging_lab_calls > MAX_PACKAGING_LAB_CALLS + 4
+                )
+                if time.monotonic() >= self.packaging_deadline or quota_spin or self._timed_out():
+                    self._interrupt_packaging_active()
+                    break
+                self._drain_tools()
+                self.phase = 'native-goal/packaging'
+                self._drain_poll_batch(
+                    stop_condition=lambda: (
+                        self.state.turns[pkg_turn_id].completed is not None
+                        or time.monotonic() >= self.packaging_deadline
+                        or self.packaging_tool_calls > MAX_PACKAGING_TOTAL_CALLS + 4
+                        or self.packaging_lab_calls > MAX_PACKAGING_LAB_CALLS + 4
+                    ),
+                )
+        except (ExecutorError, _TimedOut):
+            # A non-cancellation Stage-2 packaging failure or idle/packaging timeout must degrade
+            # gracefully into Stage-3 finalization rather than discarding completed research work.
+            if self._cancelled():
+                raise _Cancelled()
+            process = getattr(self.transport, 'process', None)
+            if process is not None and process.poll() is not None:
+                raise
+            try:
+                self._interrupt_packaging_active()
+            except (ExecutorError, OSError):
+                raise
+            except _TimedOut:
+                pass
+        finally:
+            self.packaging = False
+            self.packaging_deadline = None
+
+    def _interrupt_packaging_active(self) -> None:
+        self.quiescing = True
+        self.last_turn_activity = time.monotonic()
+        prev_bypass = getattr(self, '_bypass_deadline_for_child_stop', False)
+        self._bypass_deadline_for_child_stop = True
+        try:
+            self.goal_control._interrupt_active()
+        finally:
+            self._bypass_deadline_for_child_stop = prev_bypass
 
     def _finalize_delivery(self, reason):
         self.finalization_reason = reason
@@ -414,12 +649,21 @@ class NativeGoalRuntime(_Runtime):
                 and getattr(self.goal_control, 'created', False)
                 and self.state.active_turns()):
             self._drain_active_turns_before_interrupt()
-        self.goal_control.pause_and_stop()
+        fin_stop_tag = (
+            'parent_slice_soft_deadline'
+            if reason == 'host_slice_budget_finalization'
+            else 'host_delivery_finalization'
+        )
+        if supports_kwarg(self.goal_control.pause_and_stop, 'stop_reason'):
+            self.goal_control.pause_and_stop(stop_reason=fin_stop_tag)
+        else:
+            self.goal_control.pause_and_stop()
         # pause_and_stop() sets quiescing=True while draining the active research turn; clear it
         # now that the paused Delivery turn is starting so bounded artifact staging is reachable.
         self.quiescing = False
         self.finalizing = True
         self.state.stage = 'delivery'
+        self.state.publisher.emit('status', 'Native goal stage: delivery', native_goal=True)
         self.transport.publish({'phase': 'native-goal-finalizing', 'thread_id': self.state.thread_id,
                                 'reason': reason, 'accepted': False})
         instructions = FINAL_INSTRUCTIONS
@@ -440,6 +684,9 @@ class NativeGoalRuntime(_Runtime):
         pause_goal = getattr(self.goal_control, 'pause_goal', None)
         if not callable(pause_goal):
             return
+        runner = getattr(self, 'subagent_runner', None)
+        if runner is not None:
+            runner.stop_all_active(stop_reason='parent_slice_soft_deadline')
         pause_goal()
         now = time.monotonic()
         budget_s = max_drain_s
@@ -498,15 +745,39 @@ class NativeGoalRuntime(_Runtime):
         pending, self.pending_tools = self.pending_tools, []
         for message in pending:
             self._server_request(message)
+        runner = getattr(self, 'subagent_runner', None)
+        if runner is not None:
+            runner.drain_pending_tools()
 
     def _server_request(self, message):
         if message['method'] == 'item/tool/call':
             params = message.get('params', {})
             tool_name = str((params if isinstance(params, dict) else {}).get('tool') or '')
             if self.quiescing:
+                if (
+                    not self.finalizing
+                    and not self._cancelled()
+                    and tool_name in SUBAGENT_HARVEST_TOOLS
+                ):
+                    if params.get('threadId') == self.state.thread_id and params.get('turnId') in self.state.turns:
+                        self.state.tools[params['turnId']].add(params.get('callId', str(message['id'])))
+                    answer_tool(self, message)
+                    return
                 self.transport.write({'id': message['id'], 'result': {'success': False,
                     'contentItems': [{'type': 'inputText', 'text':
                         'Research tools are stopped while the host pauses or finalizes this Delivery.'}]}})
+                return
+            if self.packaging:
+                if tool_name in PACKAGING_ALLOWED_TOOLS:
+                    if params.get('threadId') == self.state.thread_id and params.get('turnId') in self.state.turns:
+                        self.state.tools[params['turnId']].add(params.get('callId', str(message['id'])))
+                    answer_tool(self, message)
+                    return
+                self.packaging_tool_calls += 1
+                self.transport.write({'id': message['id'], 'result': {'success': False,
+                    'contentItems': [{'type': 'inputText', 'text':
+                        'Open-ended exploration and subagents are stopped during pre-finalization packaging. '
+                        'Only bounded packaging, preflight, read-only inspection, and artifact staging tools are permitted.'}]}})
                 return
             if self.finalizing:
                 used = int(getattr(self, 'finalization_staging_calls', 0))
@@ -591,6 +862,22 @@ class NativeGoalRuntime(_Runtime):
 
     def _publish_goal_binding(self, paused, failure):
         if not self.goal_control.created:
+            if self.state.thread_id and failure is None:
+                # Reconcile the earlier native-goal-thread 'running' marker when initial
+                # thread/goal/set was rejected before creating a persistent goal.
+                self.transport.publish({
+                    'phase': 'native-goal',
+                    'action': 'cleared',
+                    'thread_id': self.state.thread_id,
+                    'goal': None,
+                    'tool_contract': tool_contract(self.request),
+                    'usage_total': None,
+                    'usage_complete': False,
+                    'parent_baseline_complete': False,
+                    'child_usage_incomplete': bool(self.state.child_usage_incomplete),
+                    'cleanup_confirmed': True,
+                    'previous_thread_id': self.previous_thread_id,
+                })
             return
         self.transport.publish({'phase': 'native-goal', 'action': 'paused' if paused else 'cleared',
             'thread_id': self.state.thread_id, 'goal': self.state.goal,
@@ -598,6 +885,8 @@ class NativeGoalRuntime(_Runtime):
                 self.state.total if self.state.total is not None else
                 self.state.baseline if not self.state.turns else None),
             'usage_complete': self._baseline_complete(),
+            'parent_baseline_complete': self._ending_parent_total_complete(),
+            'child_usage_incomplete': bool(self.state.child_usage_incomplete),
             'cleanup_confirmed': failure is None,
             'previous_thread_id': self.previous_thread_id})
 
@@ -618,15 +907,40 @@ class NativeGoalRuntime(_Runtime):
             )
         )
 
-    def _baseline_complete(self):
+    def _ending_parent_total_complete(self) -> bool:
+        """Whether this session's ending cumulative ``usage_total`` is complete as a future baseline."""
         if not self.state.turns:
-            return self.state.baseline is not None and self.state.usage_complete
+            return (
+                self.state.baseline is not None
+                and getattr(self.state, 'parent_baseline_complete', self.state.usage_complete)
+            )
         confirmed = self._confirmed_completed_usage(stopped=self._closed_stopped)
-        return bool(self.state.total is not None and self.state.counters_consistent
-                    and (not self.transport.forced_shutdown or confirmed)
-                    and set(self.state.turns) <= self.state.usage_turns
-                    and all(turn.completed and turn.completed['status'] == 'completed'
-                            for turn in self.state.turns.values()))
+        paused_cleanly = bool(
+            self._closed_stopped == 'cancelled'
+            and isinstance(self.state.goal, dict)
+            and self.state.goal.get('status') == 'paused'
+        )
+        return bool(
+            self.state.total is not None
+            and self.state.counters_consistent
+            and (not self.transport.forced_shutdown or confirmed or paused_cleanly)
+            and set(self.state.turns) <= self.state.usage_turns
+            and all(
+                turn.completed and turn.completed['status'] == 'completed'
+                for turn in self.state.turns.values()
+            )
+        )
+
+    def _parent_baseline_complete(self) -> bool:
+        return bool(
+            getattr(self.state, 'parent_baseline_complete', self.state.usage_complete)
+            and self._ending_parent_total_complete()
+        )
+
+    def _baseline_complete(self):
+        if self.state.child_usage_incomplete:
+            return False
+        return self._parent_baseline_complete() and bool(self.state.usage_complete)
 
     def _finalize_usage(self, stopped):
         raw = self.transport.raw
@@ -648,7 +962,12 @@ class NativeGoalRuntime(_Runtime):
             # thread/tokenUsage/updated so NativeGoalState._usage recognizes late-drained
             # turn IDs instead of dropping their token receipts as unknown turns.
             replay_terminal_content(messages, self.state)
+            runner = getattr(self, 'subagent_runner', None)
             for message in messages:
+                event = Notification(message)
+                self.state.observe_child_usage(event)
+                if runner is not None:
+                    runner.observe_usage(event)
                 if message.get('method') == 'thread/tokenUsage/updated':
                     self.state.notification(message)
         except (CodexError, KeyError, TypeError, ValueError):

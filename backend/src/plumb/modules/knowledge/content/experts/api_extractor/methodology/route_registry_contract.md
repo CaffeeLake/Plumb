@@ -13,19 +13,16 @@ constraints:
     - {kind: "expert_class", match: "eq:E"}
   prerequisites:
     - "完整材料、还原代码、配置、反编译/编译产物和运行/网关材料已可读"
-    - "api_extractor scripts/route_registry_check.py 可执行"
+    - "api_extractor scripts/shard_and_verify_interfaces.py 可执行"
   stop_conditions:
-    - "无法建立 route_registry -> network_interfaces 对账 -> partial"
+    - "无法建立 interface_location.json 与 30 行分片 CSV（interfaces_*.csv）对账 -> partial"
     - "存在影响路由枚举的 unresolved/duplicate route source -> summary.coverage_state=partial，禁止全量覆盖 complete；阶段 delivery 需按结构化基线合同判断"
-    - "协议计数、接口数量和 report stats 不一致 -> partial"
+    - "协议计数、接口总数与 30 行分片 CSV 汇总（shard_and_verify_interfaces.py 复算）不一致 -> partial"
   neighbor_boundary: "arch_analyst=框架拓扑 | code_restorer=框架体和反编译产物 | surface_mapper=暴露面 | dynamic_prober=可达性验证 | 本档=通用注册图和接口清单"
 evidence_required:
-  - "route_registry.json"
-  - "route_registry_check.json"
-  - "route_source_candidates.json"
-  - "network_interfaces.csv"
-  - "analysis_report.md"
-  - "API_EXTRACTOR_STATS 行"
+  - "interface_location.json"
+  - "interfaces_shards_csv"
+  - "shard_and_verify_interfaces_receipt"
 validity: {as_of: "2026-11-28", review_by: "2027-02-28", target_range: "任意语言、框架、自研 dispatcher、SOAP/REST/WS/RPC 的接口提取"}
 ---
 

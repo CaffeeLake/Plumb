@@ -12,16 +12,16 @@ constraints:
   not_applies:
     - {kind: "expert_class", match: "eq:B"}
   prerequisites:
-    - "extracted_tree 已挂载可读（优先物化只读目录 extracted_root_abs），且确认本轮增量补漏范围"
+    - "extracted_tree 已挂载可读（优先物化只读目录 extracted_root_abs），且确认本轮增量整理或状态缝合范围"
   stop_conditions:
-    - "已有 vuln_* 盲区与跨类高危原语均已完成源码追踪并输出候选点或排除依据"
-    - "核心字节码/二进制未还原则登记 open_items 移交 code_restorer"
-  neighbor_boundary: "extractor/code_restorer=物化源码树 | vuln_*=主力专项审计 | free_auditor=按需跨类补漏挖掘 | dynamic_prober=流式实弹验证 | review_falsifier=纯静态/按需盲审证伪"
+    - "目标增量边界、跨类组合假设与新发现子应用入口均已完成源码追踪并输出候选点、排除依据或精准 handoff_exposure"
+    - "核心源码/运行态物理不可得 -> blocked"
+  neighbor_boundary: "extractor/code_restorer/api_extractor=首轮全量基线 | vuln_*=垂直专项审计 | free_auditor=阶段5-6增量边界整理与跨类状态缝合中枢（承接退休单例后的局部增量还原/入口梳理） | cred_config_hunter/auth_auditor=凭据与认证绕过专项 | dynamic_prober=流式实弹验证 | chain_analyst=多跳成链"
 ---
 
 ## 概述
 
-定义 `free_auditor` 从运行态与物化源码树出发，用最小批探脚本锁定产品特有高危面并交付轻量 `points/<point_id>/point.json` 的标准作业流。
+定义 `free_auditor` 作为**增量边界整理与跨类状态缝合中枢**的标准作业流：既做跨模块/跨漏洞族的状态迁移缝合，也承接上游单例测绘专家退休后的局部增量还原与入口梳理，交付轻量 `points/<point_id>/point.json` 与带坐标的 `handoff_exposure`。
 
 ## 下一跳
 
@@ -30,28 +30,26 @@ constraints:
 
 ## 正文
 
-### 1. 四步深度狩猎工作流
+### 1. 四步增量边界整理与状态缝合工作流
 
-1. **锚定真实运行态与源码根**：
-   - 先读 `inputs/runtime_env/` 了解监听端口、反向代理、容器挂载与运行开关；
-   - 读取 `inputs/extracted_tree/extraction_location.json` 中的 `extracted_root_abs` 与 `inputs/restored_source/` 中的 `source_root_abs`，直接访问实验机已 `chmod -R a-w` 的物化只读目录树；
-   - 若 `inputs/route_registry/interface_location.json` 已就绪，读取分片路由索引作为外部可达入口基线。
-2. **批探脚本精准筛面（限 1–2 次批处理）**：
-   - 编写紧凑 Python 批探脚本一次性扫描鉴权白名单/拦截器排除规则、未授权路由、文件上传/解压/写入点、命令/脚本/模板/表达式求值点、反序列化入口与管理诊断接口；
-   - 脚本只向 stdout 输出高信噪比候选摘要（文件路径、行号、路由与匹配代码片段），禁止倾倒海量无关日志。
+1. **锚定增量上下文与已有原语**：
+   - 读 `inputs/runtime_env/`、`inputs/extracted_tree/extraction_location.json`（`extracted_root_abs`）、`inputs/restored_source/`（`source_root_abs` 与 `src/_ir/`）、`inputs/route_registry/interface_location.json` 及 `inputs/credentials/`；
+   - 明确本单的增量目标（跨类缝合首批中间原语 / 新解锁信任域 / 动态暴露的新子应用或内部服务），避开已完成 `vuln_*` 常规入口。
+2. **双模式有界批探（限 1–2 次批处理）**：
+   - **模式 A（跨类状态缝合）**：围绕共享载体（文件/DB/Session/配置键/消息队列）扫描“低危原语或已获凭据 + 正常业务功能（导入导出、配置重载、模板/报表、调度、插件）”的 `Requires → Provides → StateCarrier` 跨族耦合路径；
+   - **模式 B（单例退休后局部增量整理）**：当 `code_restorer`/`api_extractor`/`surface_mapper` 已退休而目标暴露新伴生子应用、未展开嵌套归档或内部控制面时，在 `$PLUMB_SESSION_WORK/` 就地执行局部只读拆壳/反编译/确定性 IR 与入口提取（禁改原始只读树、禁重压全量归档），梳理其独立路由与鉴权边界。
 3. **跨文件源码精读与污点闭合**：
-   - 围绕可疑入口正向追踪参数解析、类型绑定与校验逻辑，或从高危 Sink 反向回溯至网络可达 Controller/Handler/RPC 服务；
-   - 重点寻找“未授权前置跳板（路径穿越绕过、静态凭据、重置/安装残留接口、SSRF/文件读）+ 后端代码执行原语”的组合通路。
-4. **轻量拆点交付与总控反馈**：
-   - 每个具备完整 source-to-sink 源码证据的独立漏洞点单独建立 `points/<point_id>/point.json`（可选配 `request.burp` 与 `trigger.md`）；
-   - 在 `analysis_report.md` 写明产品鉴权架构特征、候选点摘要，以及建议 Conductor 追加派发的专项 `vuln_*` 方向。
+   - 追清入口→参数解析→状态写入/读取→下游危险消费者的完整链路，核实认证边界与生产稳态存活条件。
+4. **轻量拆点交付与向未退休专家双向接力**：
+   - 每个独立高危点落盘 `points/<point_id>/point.json`（推荐附 `request.burp` 与含 `Requires → Provides → StateCarrier` 语义的 `trigger.md`）；
+   - 在 `analysis_report.md` 沉淀增量边界地图与多跳组合假设；发现专属垂直深挖面或新凭据载体时，在 `Delivery.open_items` 前 2 条置顶（≤140 字）写带**精确坐标**（`file:line` / `/path` / `A->B`）的 `handoff_exposure[<expert_id>]`，**仅指向未退休专家**（`cred_config_hunter`/`auth_auditor`/目标 `vuln_*`，不回抛已退休单例专家）。
 
 ### 2. `point.json` 必填契约
 
 无需生成 `coverage_matrix.csv` 或 `coverage_reconciliation.json`。每个 `points/<point_id>/point.json` 必须包含：
 
-- `point_id`：与目录名完全一致的非空字符串（如 `"unauth_groovy_eval_01"`）；
-- `entry_point` 或 `location`：真实外部入口（如 `"POST /api/v1/diag/run"`）或精确源码行号（如 `"src/DiagService.java:118"`）；
-- `vuln_class` 或 `expert_class_state`：漏洞类型（如 `"code_exec"`、`"route_bypass"`、`"deserialization"`、`"file_write"`、`"sqli"`）；
+- `point_id`：与目录名完全一致的非空字符串；
+- `entry_point` 或 `location`：真实外部/内部入口（如 `"POST /api/v1/diag/run"`）或精确源码行号；
+- `vuln_class` 或 `expert_class_state`：漏洞类别（如 `"code_exec"`、`"route_bypass"`、`"deserialization"`、`"file_write"`、`"sqli"`）；
 - `evidence_refs`：非空字符串列表，绑定当前会话真实观测 ID；
-- 建议补充 `auth_precondition`、`sink`、`controlled_inputs` 与动态判定 marker 建议，供 `dynamic_prober` 直接构造实弹探针。
+- 推荐补充 `auth_precondition`、`sink`、`controlled_inputs` 与动态判定 marker 建议，供 `dynamic_prober` 与 `chain_analyst` 直接消费。

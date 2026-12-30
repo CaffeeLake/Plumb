@@ -104,8 +104,9 @@ class ProbeRuntime:
                     'expected_codex_home': str(expected_root),
                     'observed_rollout_path': str(rollout_path),
                     'remediation_hint': (
-                        '检测到 codex 启动脚本覆盖了 CODEX_HOME，导致 rollout 写入外部目录；'
-                        '请将包装脚本中的 export CODEX_HOME=... 改为 export CODEX_HOME="${CODEX_HOME:-...}"。'
+                        'Codex launcher script overrode CODEX_HOME and wrote rollout files outside the '
+                        'isolated directory; update export CODEX_HOME=... in the wrapper script to '
+                        'export CODEX_HOME="${CODEX_HOME:-...}".'
                     ),
                 }
                 self.transport.isolation_breach = breach

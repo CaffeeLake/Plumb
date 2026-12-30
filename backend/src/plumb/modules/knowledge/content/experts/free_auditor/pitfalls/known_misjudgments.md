@@ -14,6 +14,7 @@ constraints:
     - "仅凭 grep 命中危险函数名就提交 point.json，未验证外部路由可达与参数可控"
     - "将测试代码、未挂载的死代码或纯客户端 CLI 工具误报为服务端网络漏洞"
     - "point.json 的 point_id 与目录名不一致，或缺失 entry_point/location、vuln_class、evidence_refs"
+    - "向已退休单例测绘专家发 handoff_exposure 或发无代码/路径坐标的空泛接力，导致内核丢弃接力信号"
   contrast_ref: "experts/free_auditor/methodology/investigation_protocol"
 ---
 
@@ -47,3 +48,8 @@ constraints:
 
 - **症状**：`points/<point_id>/point.json` 内 `point_id` 与 `<point_id>` 目录名不一致，或漏填 `entry_point`/`location`、`vuln_class`/`expert_class_state`、`evidence_refs`。
 - **正判**：提交前核对每个 `point.json` 必填四要素齐全，无孤立附属文件。
+
+### 5. 空泛接力或向已退休单例回抛
+
+- **症状**：发现新子应用/未展开归档时直接写 `handoff_exposure[code_restorer]` 或无坐标套话，被端口总线过滤丢失。
+- **正判**：局部增量拆包/入口梳理在 `$PLUMB_SESSION_WORK/` 就地完成；向外接力只指向未退休专项（`cred_config_hunter`/`auth_auditor`/`vuln_*`）且必带精确路径或 `file:line` 坐标。

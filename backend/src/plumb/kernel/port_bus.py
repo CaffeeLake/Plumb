@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import re
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Collection, Iterable, Sequence
 
 from plumb.contracts.io_registry import (
     DAG_ROLE_ENRICHMENT,
@@ -904,6 +904,7 @@ def _build_coverage_gaps(
     *,
     restore_degradation: dict | None = None,
     publication: dict | None = None,
+    active_or_waiting_experts: Collection[str] = (),
 ) -> list[dict]:
     """Build a persistent, owner-attributed coverage gap tracker for Lead decision-making."""
     gaps: list[dict] = []
@@ -1040,7 +1041,155 @@ def _build_coverage_gaps(
                 'close_evidence': 'accepted review_attack_validator trigger_verdicts.csv with yes_on_target',
             })
 
+    # 6. Slice-truncated static audit experts with remaining non-structural units
+    static_pkts_by_expert: dict[str, list[PortPacket]] = {}
+    for pkt in active_packets:
+        if pkt.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value and pkt.status == PACKET_ACCEPTED:
+            static_pkts_by_expert.setdefault(pkt.producer_expert_id, []).append(pkt)
+    busy_experts = set(active_or_waiting_experts or ())
+    slice_gaps: list[dict] = []
+    for eid in sorted(static_pkts_by_expert):
+        if eid in busy_experts:
+            continue
+        pkts = sorted(
+            static_pkts_by_expert[eid],
+            key=lambda p: (_seq_num(p.work_order_id), p.generation, _seq_num(p.packet_id)),
+        )
+        # Cap incremental follow-ups at 2 slices when zero candidates are found, matching
+        # _zero_candidate_repeat_audit_problem so Lead is never urged into a rejected 3rd repeat.
+        zero_slices = sum(
+            1 for p in pkts
+            if int((p.summary_meta or {}).get('candidate_count', 0) or 0) == 0
+            and not (p.summary_meta or {}).get('point_ids')
+        )
+        if zero_slices >= 2 or len(pkts) >= 3:
+            continue
+        closed_across_slices: set[str] = set()
+        for p in pkts:
+            closed_across_slices.update(
+                str(u) for u in ((p.summary_meta or {}).get('closed_unit_ids') or ()) if u
+            )
+        latest_unresolved = [
+            str(u) for u in ((pkts[-1].summary_meta or {}).get('unresolved_unit_ids') or ())
+            if u and str(u) not in closed_across_slices
+        ]
+        if not latest_unresolved:
+            continue
+        sample = ','.join(latest_unresolved[:4])
+        if len(latest_unresolved) > 4:
+            sample += f',+{len(latest_unresolved) - 4}'
+        slice_gaps.append({
+            'type': 'static_slice_incomplete',
+            'summary': (
+                f'{eid} slice left {len(latest_unresolved)} unit(s) unresolved ({sample}); '
+                'dispatch incremental follow-up with independent_reason'
+            )[:160],
+            'owner': eid,
+            'close_evidence': f'follow-up {eid} audit closing {sample}'[:120],
+        })
+    if slice_gaps:
+        # Insert slice-incomplete gaps ahead of lower-priority advisory tail items so 12 KiB
+        # compaction ([:4] / [:3]) does not silently drop actionable slice continuations.
+        insert_at = min(2, len(gaps))
+        gaps[insert_at:insert_at] = slice_gaps
+
     return gaps[:8]
+
+
+_PENDING_HANDOFF_EXPOSURE_RE = re.compile(
+    r'handoff_exposure\[\s*`?([a-z0-9_,/\s|`-]+)`?\s*\]\s*:\s*(.+)',
+    re.IGNORECASE,
+)
+
+
+def _collect_pending_handoff_exposures(
+    store,
+    task_id: str,
+    *,
+    completed_audits: dict[str, int],
+    active_or_completed_experts: Collection[str],
+    work_orders_by_id: dict[str, object] | None = None,
+    active_packet_wo_ids: set[str] | None = None,
+    stale_packet_wo_ids: set[str] | None = None,
+    ready_targets: set[str] | None = None,
+    plane_set: set[str] | None = None,
+    exclude_fleet_ops: bool = False,
+    completed_singletons: dict[str, dict] | None = None,
+    mounted_ids: set[str] | None = None,
+) -> list[dict]:
+    """Extract unscheduled ``handoff_exposure[<expert_id>]: ...`` items from active accepted deliveries."""
+    if not hasattr(store, 'latest_deliveries_for_task'):
+        return []
+    try:
+        latest_deliveries = store.latest_deliveries_for_task(task_id)
+    except Exception:
+        return []
+    already_handled = set(completed_audits) | set(active_or_completed_experts)
+    seen_targets: dict[str, dict] = {}
+    ordered_wo_ids = sorted(latest_deliveries, key=lambda wid: (_seq_num(wid), str(wid)))
+    for wo_id in ordered_wo_ids:
+        if work_orders_by_id is not None and wo_id not in work_orders_by_id:
+            continue
+        if stale_packet_wo_ids and wo_id in stale_packet_wo_ids and (
+            not active_packet_wo_ids or wo_id not in active_packet_wo_ids
+        ):
+            continue
+        if active_packet_wo_ids and wo_id not in active_packet_wo_ids:
+            continue
+        row = latest_deliveries[wo_id]
+        if not isinstance(row, dict) or row.get('disposition') != 'accepted':
+            continue
+        wo_obj = work_orders_by_id.get(wo_id) if work_orders_by_id is not None else None
+        source_eid = str(
+            (getattr(wo_obj, 'expert_id', '') if wo_obj is not None else '')
+            or row.get('expert_id')
+            or ''
+        )
+        output_doc = (
+            row.get('output') if isinstance(row.get('output'), dict)
+            else (row.get('payload') if isinstance(row.get('payload'), dict) else {})
+        )
+        open_items = output_doc.get('open_items')
+        if not isinstance(open_items, list):
+            continue
+        for item in open_items:
+            text = str(item.get('description') if isinstance(item, dict) else item or '').strip()
+            match = _PENDING_HANDOFF_EXPOSURE_RE.search(text)
+            if not match:
+                continue
+            raw_targets = re.split(r'[,/|]+', match.group(1).replace('`', ''))
+            note = match.group(2).strip()[:120]
+            for raw_t in raw_targets:
+                target_eid = raw_t.strip().lower()
+                if not target_eid or target_eid == source_eid or target_eid in already_handled:
+                    continue
+                target_contract = EXPERT_IO_REGISTRY.get(target_eid)
+                if target_contract is None:
+                    continue
+                if plane_set is not None and target_contract.plane not in plane_set:
+                    continue
+                if exclude_fleet_ops and target_eid == 'ops_fleet_engineer':
+                    continue
+                if completed_singletons is not None and _is_retired_singleton_producer(target_contract, completed_singletons):
+                    continue
+                if mounted_ids is not None and target_eid not in mounted_ids:
+                    continue
+                if ready_targets is not None and target_eid not in ready_targets:
+                    continue
+                if target_eid not in seen_targets:
+                    seen_targets[target_eid] = {
+                        'target_expert_id': target_eid,
+                        'from_expert_id': source_eid,
+                        'exposure': note,
+                    }
+                elif note and note not in seen_targets[target_eid]['exposure']:
+                    merged_note = f"{seen_targets[target_eid]['exposure']}; {note}"[:160]
+                    seen_targets[target_eid]['exposure'] = merged_note
+                    if source_eid and source_eid not in seen_targets[target_eid]['from_expert_id'].split(','):
+                        seen_targets[target_eid]['from_expert_id'] = (
+                            f"{seen_targets[target_eid]['from_expert_id']},{source_eid}"
+                        )[:64]
+    return [seen_targets[k] for k in sorted(seen_targets)][:6]
 
 
 def _completed_audits_summary(active_packets: Sequence[PortPacket]) -> dict[str, int]:
@@ -1166,6 +1315,7 @@ def _compute_spine_next(
     condition_blocked_count: int = 0,
     recoverable_condition_blocked_keys: Sequence[str] = (),
     is_native: bool = False,
+    has_open_static_followups: bool = False,
 ) -> list[str]:
     """Select the 1-2 highest-priority frontier spine experts for Spine-First scheduling."""
     has_env = PortType.RUNTIME_ENV_STATE.value in ports_summary
@@ -1228,14 +1378,20 @@ def _compute_spine_next(
             frontier.append('dynamic_prober')
         if not stage5_audit_ran and 'free_auditor' in ready_spine:
             frontier.append('free_auditor')
-        if not frontier and not has_report and 'report_writer' in ready_spine:
+        if not frontier and not has_report and not has_open_static_followups and 'report_writer' in ready_spine:
             frontier.append('report_writer')
     elif has_candidates:
         if (verification_queue or (not has_dyn and total_candidates > 0)) and 'dynamic_prober' in ready_spine:
             frontier.append('dynamic_prober')
         if not stage5_audit_ran and 'free_auditor' in ready_spine:
             frontier.append('free_auditor')
-        if not frontier and not has_report and total_candidates == 0 and 'report_writer' in ready_spine:
+        if (
+            not frontier
+            and not has_report
+            and total_candidates == 0
+            and not has_open_static_followups
+            and 'report_writer' in ready_spine
+        ):
             frontier.append('report_writer')
     elif has_routes:
         if 'free_auditor' in ready_spine:
@@ -1250,6 +1406,8 @@ def _compute_spine_next(
             if eid == 'chain_analyst' and total_exists == 0:
                 continue
             if eid == 'poc_author' and total_chains == 0:
+                continue
+            if eid == 'report_writer' and has_open_static_followups and total_exists == 0:
                 continue
             if eid in ready_spine:
                 frontier.append(eid)
@@ -1695,12 +1853,45 @@ def build_planner_view(
     if has_report_publication_defect:
         completed_singletons.pop(PortType.PRODUCT_REPORT_BUNDLE.value, None)
 
+    all_wos = []
+    author_wos_by_id: dict[str, object] = {}
+    waiting_by_expert: dict[str, list[dict]] = {}
+    active_or_waiting_experts: set[str] = set()
+    completed_or_active_experts: set[str] = set()
+    if hasattr(store, 'list_work_orders'):
+        from plumb.kernel.external_input import work_external_input_scope
+
+        try:
+            all_wos = [row.record for row in store.list_work_orders(task_id)]
+        except Exception:
+            all_wos = []
+        superseded_wos = {wo.replacement_of for wo in all_wos if wo.replacement_of}
+        for wo in all_wos:
+            if wo.exit_review_for or wo.work_order_id in superseded_wos:
+                continue
+            author_wos_by_id[wo.work_order_id] = wo
+            if wo.status in ('pending', 'running', 'waiting', 'paused'):
+                active_or_waiting_experts.add(wo.expert_id)
+                completed_or_active_experts.add(wo.expert_id)
+            elif wo.status == 'completed':
+                completed_or_active_experts.add(wo.expert_id)
+            if wo.status == 'waiting':
+                w_item: dict = {
+                    'wo': wo.work_order_id,
+                    'for': wo.waiting_for or 'waiting',
+                }
+                if wo.waiting_for == 'external_input':
+                    scope_info = work_external_input_scope(store, task_id, wo.work_order_id)
+                    w_item['scope'] = scope_info['dependency_scope']
+                waiting_by_expert.setdefault(wo.expert_id, []).append(w_item)
+
     coverage_gaps = _build_coverage_gaps(
         active_packets,
         stale_packets,
         condition_blocked_board,
         restore_degradation=restore_degradation,
         publication=pub_state,
+        active_or_waiting_experts=active_or_waiting_experts,
     )
     completed_audits = _completed_audits_summary(active_packets)
 
@@ -1771,27 +1962,6 @@ def build_planner_view(
 
     plane_set = set(planes)
     eff_stacks = _effective_stacks(detected_stacks)
-    waiting_by_expert: dict[str, list[dict]] = {}
-    if hasattr(store, 'list_work_orders'):
-        from plumb.kernel.external_input import work_external_input_scope
-
-        try:
-            all_wos = [row.record for row in store.list_work_orders(task_id)]
-        except Exception:
-            all_wos = []
-        superseded_wos = {wo.replacement_of for wo in all_wos if wo.replacement_of}
-        for wo in all_wos:
-            if wo.exit_review_for or wo.work_order_id in superseded_wos:
-                continue
-            if wo.status == 'waiting':
-                w_item: dict = {
-                    'wo': wo.work_order_id,
-                    'for': wo.waiting_for or 'waiting',
-                }
-                if wo.waiting_for == 'external_input':
-                    scope_info = work_external_input_scope(store, task_id, wo.work_order_id)
-                    w_item['scope'] = scope_info['dependency_scope']
-                waiting_by_expert.setdefault(wo.expert_id, []).append(w_item)
 
     experts_brief: list[dict] = []
     ready_non_retired: set[str] = set()
@@ -1904,6 +2074,29 @@ def build_planner_view(
             else:
                 ready_experts_list.append(eid)
 
+    active_pkt_wos = {pkt.work_order_id for pkt in active_packets if pkt.status == PACKET_ACCEPTED and pkt.work_order_id}
+    stale_pkt_wos = {pkt.work_order_id for pkt in stale_packets if pkt.work_order_id}
+    pending_handoff_exposures = _collect_pending_handoff_exposures(
+        store,
+        task_id,
+        completed_audits=completed_audits,
+        active_or_completed_experts=completed_or_active_experts,
+        work_orders_by_id=author_wos_by_id if hasattr(store, 'list_work_orders') else None,
+        active_packet_wo_ids=active_pkt_wos if active_pkt_wos else None,
+        stale_packet_wo_ids=stale_pkt_wos if stale_pkt_wos else None,
+        ready_targets=ready_non_retired,
+        plane_set=plane_set,
+        exclude_fleet_ops=exclude_fleet_ops,
+        completed_singletons=completed_singletons,
+        mounted_ids=mounted_ids,
+    )
+    open_slice_owners = [
+        str(g.get('owner')) for g in coverage_gaps
+        if g.get('type') == 'static_slice_incomplete'
+        and g.get('owner') in ready_non_retired
+    ]
+    has_open_static_followups = bool(open_slice_owners or pending_handoff_exposures)
+
     recoverable_cb_keys = _recoverable_condition_blocked_keys(store, task_id, active_packets)
     spine_next = _compute_spine_next(
         ready_spine=ready_spine,
@@ -1918,6 +2111,7 @@ def build_planner_view(
         condition_blocked_count=len(condition_blocked_board),
         recoverable_condition_blocked_keys=recoverable_cb_keys,
         is_native=bool(eff_stacks & _NATIVE_BINARY_STACK_SET),
+        has_open_static_followups=has_open_static_followups,
     )
     completed_static = {
         eid for eid in completed_audits if _is_stage5_static_specialist(eid)
@@ -1970,6 +2164,12 @@ def build_planner_view(
         handoff_targets=handoff_targets,
         handoff_followup=handoff_followup,
     )
+    followup_rce = list(dict.fromkeys([
+        *open_slice_owners,
+        *(h['target_expert_id'] for h in pending_handoff_exposures if h.get('target_expert_id') in ready_non_retired),
+        *recommended_rce,
+    ]))
+    recommended_rce = followup_rce[:6]
     observed_signals = compute_observed_surface_signals(active_packets)
 
     surface_cursor: dict = {
@@ -2029,6 +2229,7 @@ def build_planner_view(
         'spine_next': spine_next,
         'recommended_rce_specialists': recommended_rce,
         **({'static_sweep': static_sweep} if static_sweep is not None else {}),
+        **({'pending_handoff_exposures': pending_handoff_exposures} if pending_handoff_exposures else {}),
         'on_demand_enrichment': {
             'policy': 'gap_only',
             'experts': ready_enrichment,
@@ -2098,7 +2299,7 @@ def build_planner_view(
         view['verified_vuln_board'] = view['verified_vuln_board'][:8]
         view['condition_blocked_board'] = view['condition_blocked_board'][:2]
         view['coverage_gaps'] = view['coverage_gaps'][:3]
-        for key in ('active_chains', 'active_pocs', 'active_reports', 'inflight_static_wos'):
+        for key in ('active_chains', 'active_pocs', 'active_reports', 'inflight_static_wos', 'pending_handoff_exposures'):
             if key in view:
                 view[key] = view[key][:3]
         view.pop('zero_candidate_streak', None)

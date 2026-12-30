@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import os
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -39,6 +40,56 @@ def expert_subagents_enabled(profile_or_session_dir) -> bool:
         return False
     frontmatter = text.split('---', 2)[1] if text.startswith('---\n') else ''
     return subagents_enabled_in_frontmatter(frontmatter)
+
+
+def native_goal_enabled_in_frontmatter(frontmatter: str) -> bool:
+    """Return True when AGENTS.md frontmatter explicitly declares ``native_goal: true``."""
+    match = re.search(r'^native_goal:\s*(true|false)\s*(?:#.*)?$', frontmatter, re.MULTILINE | re.IGNORECASE)
+    return bool(match and match.group(1).lower() == 'true')
+
+
+def expert_native_goal_enabled(profile_or_session_dir) -> bool:
+    """Safely check whether an expert profile or prepared session directory declares ``native_goal: true``."""
+    if not profile_or_session_dir:
+        return False
+    agents_file = Path(profile_or_session_dir) / 'AGENTS.md'
+    if not agents_file.is_file():
+        return False
+    try:
+        text = agents_file.read_text(encoding='utf-8')
+    except OSError:
+        return False
+    frontmatter = text.split('---', 2)[1] if text.startswith('---\n') else ''
+    return native_goal_enabled_in_frontmatter(frontmatter)
+
+
+def work_expert_flag_enabled(kernel, store, work, flag: str, *, session_dir: str | None = None) -> bool:
+    """Resolve ``subagents`` or ``native_goal`` identically across prepared session_dir and preflight mount_report."""
+    if flag == 'subagents':
+        checker = expert_subagents_enabled
+    elif flag == 'native_goal':
+        checker = expert_native_goal_enabled
+    else:
+        raise ValueError(f'Unsupported expert policy flag: {flag!r}')
+    if session_dir:
+        if checker(session_dir):
+            return True
+        if os.path.isfile(os.path.join(session_dir, 'AGENTS.md')):
+            return False
+    if work is None:
+        return False
+    mount_report = getattr(kernel, 'mount_report', None)
+    if not callable(mount_report):
+        return False
+    try:
+        report = mount_report(task_id=work.task_id)
+    except Exception:
+        return False
+    entries = report.get('experts', ()) if isinstance(report, dict) else ()
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get('expert_id') == work.expert_id and entry.get('path'):
+            return checker(entry['path'])
+    return False
 
 
 def expert_policy(entry):
@@ -82,6 +133,7 @@ def expert_policy(entry):
             'budget': {}, 'exit_gate': gate, 'artifacts': artifacts,
             'profile_path': str(Path(entry['path'])),
             'subagents': subagents_enabled_in_frontmatter(frontmatter),
+            'native_goal': native_goal_enabled_in_frontmatter(frontmatter),
             'static_audit_checker_source': source,
             'static_audit_coverage': static_audit_coverage,
             'dynamic_verification_checker_source': dynamic_source,

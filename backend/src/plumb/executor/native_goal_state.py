@@ -31,9 +31,17 @@ class NativeGoalState(TurnState):
         self.explicit_starting = False
         self.stage = 'research'
         resume = request.native_goal_resume or {}
+        if resume.get('child_usage_incomplete') is True:
+            self.child_usage_incomplete = True
         baseline = token_counts(resume.get('usage_total'))
-        if resume.get('usage_complete') is True and baseline is not None:
-            self.baseline, self.usage_complete = baseline, True
+        parent_ok = (
+            resume.get('parent_baseline_complete') is True
+            or resume.get('usage_complete') is True
+        )
+        self.parent_baseline_complete = parent_ok if request.thread_id else True
+        if parent_ok and baseline is not None:
+            self.baseline = baseline
+            self.usage_complete = (resume.get('usage_complete') is True) and not self.child_usage_incomplete
             self.baseline_source = 'native_resume_receipt'
 
     def notification(self, message):
@@ -104,7 +112,9 @@ class NativeGoalState(TurnState):
             return
         if turn_id not in self.turns:
             if self.request.thread_id and not self.turns and not self.explicit_starting:
-                self.baseline, self.total, self.usage_complete = total, total, True
+                self.baseline, self.total = total, total
+                self.parent_baseline_complete = True
+                self.usage_complete = not self.child_usage_incomplete
                 self.baseline_source = 'restored_thread_total'
             # Current-turn usage can precede turn/start's acknowledgement. Once its
             # identity is known, final raw replay counts it against the existing baseline.

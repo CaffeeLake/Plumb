@@ -62,7 +62,15 @@ def _failure_category(receipt, missing, failed):
 
 
 def saved_receipt_description(receipt):
-    docs = '开启' if receipt.get('documentation_search') else '关闭'
-    return (f'已有自检回执未通过（时间：{receipt.get("recorded_at", "未记录")}；'
-            f'profile：{receipt.get("profile", "未记录")}；文档检索：{docs}）。'
-            '本次仅核对已有回执，未执行新的模型自检')
+    from plumb.contracts.i18n import tr
+
+    docs_zh = '开启' if receipt.get('documentation_search') else '关闭'
+    docs_en = 'enabled' if receipt.get('documentation_search') else 'disabled'
+    rec_at_zh = receipt.get('recorded_at', '未记录')
+    rec_at_en = receipt.get('recorded_at', 'unrecorded')
+    prof_zh = receipt.get('profile', '未记录')
+    prof_en = receipt.get('profile', 'unrecorded')
+    return tr(
+        f'已有自检回执未通过（时间：{rec_at_zh}；profile：{prof_zh}；文档检索：{docs_zh}）。本次仅核对已有回执，未执行新的模型自检',
+        f'Existing self-check receipt did not pass (recorded_at: {rec_at_en}; profile: {prof_en}; documentation_search: {docs_en}). Checked saved receipt only without running a new model probe',
+    )

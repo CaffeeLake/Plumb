@@ -46,7 +46,7 @@ kb_policy:
 
 0. **零热身**：开局仅读 `taskpack.json` 与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次。
 1. **硬收敛批探查（`plumb_lab_run <= 10`、`plumb_lab_read <= 10`）**：
-   - **脚本 1（sink + 依赖树快筛，1–2 轮）**：直读还原源码树与制品目录，一次扫全 7 单元反序列化 sink 并核查实际依赖树/JAR/npm/pip 可用 gadget 库，摘要写 `work/probe_summary.txt`；
+   - **脚本 1（sink + 依赖树快筛，1–2 轮）**：直读还原源码树（含 `src/_ir/` 确定性 IR 副树）与制品目录，一次扫全 7 单元反序列化 sink 并核查实际依赖树/JAR/npm/pip 可用 gadget 库（不可读载体禁判 `refuted`），摘要写 `work/probe_summary.txt`；
    - **脚本 2（入口、Filter 与盲验，2–4 轮）**：聚焦 Top 1–3 调用点抽出入口→sink 链、白名单/Filter 校验及盲验方案（`URLDNS`/异常差分/OOB），写 `work/triage_pack.txt` 读完。
 2. **机检规则**：`class_state` 仅 8 值（`java`/`dotnet`/`php`/`python`/`ruby`/`yaml_json`/`binary`/`other`），前 7 态禁配 `not_applicable`（`not_applicable` 必用 `other` + 排除理由）；`evidence_refs` 只填本工单真实回执 ID（`host-observation-*`/`input-*`），禁裸路径。
 3. **脚本 3 一键打包**：写 `work/audit_draft.json`，运行 `common/scripts/package_static_audit.py` 生成产物并批量提交；跨类不变性引 `cross_class_integrity.evidence_id`。
@@ -56,4 +56,4 @@ kb_policy:
 - 产物写 `out-{session_id}/`：`analysis_report.md`、`coverage_matrix.csv`、`coverage_reconciliation.json` 及候选 `points/<point_id>/` 六件套；`findings.kind=vuln-deserialization`。
 - 最终回复仅输出紧凑 delivery/v2 JSON（12 固定键、`artifacts: []`、`artifact_refs: [...]`、`material_dependencies: []`、`gate_id="gate-vuln_deserialization"`）。
 - 未闭合单元在报告写 `full_analysis_status=partial` 并记 `gaps`/`open_items`；7 单元暂存完后顶层 `Delivery.status="complete"`、`g1`/`gz` 报 `met`（无候选 `g2` 报 `not_applicable`），`external_input_requests=[]`、`runtime_prerequisite_gaps=[]`；禁自封 `achieved`。
-- **邻域敞口与二阶汇点接力**：源码有真实 `ObjectInputStream`/反序列化汇点且 classpath 含可用 gadget、仅缺直连入参，或见 SAML/SSO/原生 ELF 解析器时，必置顶在 `open_items` 记 `handoff_exposure[<id>]: <file/class> — <exposure>`（如 `vuln_file_access`/`vuln_crypto_misuse`/`vuln_mem_primitive`/`chain_analyst`），禁仅标 `refuted` 静默丢链。
+- **邻域敞口、安全包装三问与 N 阶算子接力**：判 `refuted` 前必过**安全包装三问**（非预期类型/编码逃逸、DB/缓存/队列二阶回读、内部高权落差）；对任一可控或二阶反序列化汇点，在 `summary`/链描述中标明 `Requires → Provides → StateCarrier`；若源码有真实汇点且依赖树含可用 gadget（仅缺直连入参），或见 SAML/SSO/原生 ELF 解析器，必置顶 `open_items` 记 `handoff_exposure[<id>]: <file/class> — <exposure>`。

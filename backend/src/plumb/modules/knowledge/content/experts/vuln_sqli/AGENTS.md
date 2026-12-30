@@ -40,8 +40,8 @@ kb_policy:
 ## 3 公理 × 强制 Subagent 三波流（`max_children=5`）
 
 - **公理 Q1 · 消费者无关的查询语法闭合**：不绑定进程内 JDBC/ORM！Wave 0 做**双向发现**：① **DB-API 反向追源**；② **二维结构共现正向追消费者**——「查询/DML 子句结构信号（子句对/参数列表/操作骨架，禁单动词宽扫）∩ 字符串变量拼接」定位一方构造点，沿返回值正向追至最终消费者（含**跨进程原生 CLI/驱动/IPC 代理**），直按本类立项。
-- **公理 Q2 · 不可读禁否证 × 槽型/方言反证**：同步扫一方反编译失败桩（落于数据访问/查询构造/CLI 组装类必降级看字节码/反汇编或标 `unresolved`）；判方言后按四槽核查**三层过滤**（全局/绑定/DAO，写行号禁泛写 `none observed`），按目标方言表达式语法反证黑名单（禁 `;|&` 防不住表达式/逗号/引号/括号求值）。
-- **公理 Q3 · 归属分层 × 权限正交 × 账实守恒**：剥三方库；认证/admin/CSRF/开关仅记 `auth_precondition`/`blocking_controls`；`audit_draft.json` 如实回填真实 `sinks_reviewed`（禁 6×1 占位）。
+- **公理 Q2 · 不可读禁否证（含 `src/_ir/`）× 槽型/方言反证**：批扫同步纳入 `src/_ir/` 确定性 IR 副树并扫一方反编译失败桩（落于数据访问/查询构造/CLI 组装类或不可读载体**禁判 `refuted`**，必降级看字节码/反汇编或标 `unresolved`）；判方言后按四槽核查**三层过滤**（全局/绑定/DAO，写行号禁泛写 `none observed`），按目标方言表达式语法反证黑名单（禁 `;|&` 防不住表达式/逗号/引号/括号求值）。
+- **公理 Q3 · 归属分层 × 权限正交 × N 阶状态算子标注 × 账实守恒**：剥三方库；认证/admin/CSRF/开关仅记 `auth_precondition`/`blocking_controls`；禁因“单跳未直达 RCE”丢弃高杠杆查询/写入拼接原语，在 `summary`/链描述中标明 `Requires → Provides → StateCarrier`（前置条件、可读写能力与目标表/持久化载体，供下游任意 N 阶组合），且在判 `refuted` 前必过**安全包装三问**（非字符串/复合结构逃逸、跨持久化二次读出轮回、内部执行身份落差）；`audit_draft.json` 如实回填真实 `sinks_reviewed`（禁 6×1 占位）。
 
 **分工铁律**：主 Agent 仅管 Wave 0 建账与 Wave 2 打包，**禁主线程串行翻源码，禁通读 `package_static_audit.py`/`static_audit_check.py` 源码**！
 

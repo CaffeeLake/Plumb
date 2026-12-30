@@ -29,9 +29,9 @@ constraints:
 ## 正文
 
 **1. 四条技术边界**(不是"授权条款",是执行事实):
-- **目标不可变**:`target.target_ref` 由 operator 命名、任务内固定。禁止自增目标、禁止切换到"看起来更有价值"的邻居系统、禁止顺着发现扩面。计划里出现 task 外的 goal -> kernel 直接拒收并记 `decisions`。
+- **目标不可变**:`target.target_ref` 由 operator 命名、任务内固定。禁止超出 `TaskPack.target` 向外部主机、公网资产或无关邻居系统扩张目标；计划里出现 task 外的 goal -> kernel 直接拒收并记 `decisions`。但在**同一已授权目标实例内部**，围绕多子应用、独立认证域（authentication realms）及本地回环控制面（`internal_trust_surface`）展开纵深探索，属于合法的范围内研究。
 - **网络 deny-by-default**:只有 lab 白名单内的地址可达。本档 `forbidden` 含 `network_request` 的(多数静态档)连白名单也不用碰——需要行为证据就写 `verification_spec` 交 `dynamic_prober`。
-- **只在 lab 实例内执行**:`lab_instance_ref` 指向的实例是唯一动手的地方;宿主(跑研究的那台机器);禁止改状态、禁止装东西、禁止起服务。
+- **只在 lab 实例内执行**:`lab_instance_ref` 指向的实例是唯一动手的目标执行面；专家禁止修改宿主机全局操作系统状态或外部服务。明确边界例外：`code_restorer` 允许将成熟的开源静态还原工具下载并安装到隔离的会话工作目录 `$PLUMB_SESSION_WORK/tools/` 中使用（禁止污染宿主机全局环境或目标容器）；`deployment_engineer` 按职责在已授权 lab 节点上管理目标容器生命周期。
 - **`confirmed` 须 `machine_observed` + repro**(详见 `../discipline/lab_repro_banner.md`)。
 
 **2. 靶场权限真实性**(与"边界"并存、不矛盾):lab 内的**被测产品按其原生完整权限运行**——该 root 就 root、该开的端口/服务/DB 全开、禁止人为降权或阉割配置。隔离做在**节点级**:网络白名单、节点与宿主分离、凭据注入治理。所以"边界"限制的是**打到哪里**,禁止限制**被测系统本身有多真实**。把弱化的环境当研究结论的依据 -> 该结论无效。

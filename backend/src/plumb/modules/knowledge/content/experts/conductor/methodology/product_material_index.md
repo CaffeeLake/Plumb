@@ -73,8 +73,8 @@ kernel 在 plan 通过溯源校验后把它落盘为 `<product workspace>/materi
 ## 下游代码级消费
 
 1. kernel 对 product 项目的 `static_analysis`、`dynamic_analysis`、`challenge` 阶段强制注入当前 index，覆盖该阶段内任意专家，包括未来新增或临时派发的分析/复核专家。
-2. kernel 同时对 `vuln_*` 静态漏洞族专家，以及 `auth_auditor`、`bypass_tester`、`dynamic_prober`、`chain_analyst`、`auth_rce_expert`、`unauth_identity_harvester`、`poc_author`、`vul_collector`、`review_attack_validator` 和原生利用规划/构造专家强制注入当前 index，兜住 ad-hoc/legacy 工单没有阶段字段的情况。
+2. kernel 同时对 `vuln_*` 静态漏洞族专家，以及 `auth_auditor`、`bypass_tester`、`dynamic_prober`、`chain_analyst`、`auth_rce_expert`、`unauth_identity_harvester`、`poc_author`、`review_attack_validator` 和原生利用规划/构造专家强制注入当前 index，兜住 ad-hoc/legacy 工单没有阶段字段的情况。
 3. 对 `product:*:static_analysis` 和 `vuln_*` 静态审计，index 必须包含至少一条 `status=available` 的 `interface_inventory` 材料；`attack_surface` 材料是可选语义补充。缺失接口基线时返回完整新 index，不得派发无接口分母的静态审计。不得为了补齐独立攻击面报告而阻塞已有足量接口行。
-4. 注入位置固定为 `context/product_material_index/index.json`；kernel 额外生成 `context/product_material_index/static_baselines.json`，并把可读的控制器本地基线文件复制进当前 session。缺少、格式错误、product 不匹配、source 未通过 kernel accepted 溯源、静态基线缺失时，计划或下游会话直接失败，不得回退到历史 session 路径。
+4. 注入位置以宿主绑定的 `materials/index.json`（及消费者只读入口 `inputs/_index.json` / `context/product_material_index/index.json`）为准，由宿主把对应的 accepted `interface_inventory` 基线材料挂载进当前 session。缺少、格式错误、product 不匹配、source 未通过 kernel accepted 溯源或静态基线缺失时，计划或下游会话直接失败，不得回退到历史 session 路径。
 5. 下游只把 index 视为路径与溯源指针，不把它当作原始证据或替代材料正文；结论仍须回指对应 `source`、`evidence_refs` 与原始材料。
-6. 静态审计专家必须按 `static_baselines.json` 的 `interface_inventory` 条目确定机器分母、入口、组件和信任边界；如注入了可选 `attack_surface`，再用它补充语义归属。源码检索只用于补齐已映射条目的链路，不得用全库扫描替代基线覆盖。
+6. 静态审计按覆盖单位对齐 `common/contract/vuln_per_point_audit.md` 与 `vuln_static_audit_gate.md`：`interface_identity` 专家以 accepted `interface_inventory` 条目为机器分母（可选 `attack_surface` 补充语义）；`semantic_unit`/`method_family` 专家以冻结目录为主体，允许对全量还原源码、`src/_ir/` 与非接口面做 sink-first 批量清点，再反向追溯入口并锚定 accepted `interface_inventory` provenance。

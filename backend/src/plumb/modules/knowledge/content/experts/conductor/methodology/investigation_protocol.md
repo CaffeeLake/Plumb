@@ -27,11 +27,11 @@ constraints:
 
 ### 2. 主干优先（Spine-First）与并行波次推进
 
-每轮以 `port_planner_view`（`spine_next`、`recommended_rce_specialists`、`on_demand_enrichment`、`completed_singleton_ports`、`coverage_gaps`）与 `verified_vuln_board` 为唯一驾驶舱：
+每轮以 `port_planner_view`（`spine_next`、`recommended_rce_specialists`、`static_sweep`、`on_demand_enrichment`、`completed_singleton_ports`、`coverage_gaps`、`ready_ports`）与 `verified_vuln_board`、`history_context` 为唯一驾驶舱：
 1. **阶段 1–4 严格串联（并发 1）**：`deployment_engineer` → `extractor` → `code_restorer`（字节码/二进制栈先行）→ `api_extractor`。
-2. **阶段 5 满载并发波次（每波 3–4 路 `vuln_*`）**：按 `detected_stacks` 并行派发互补的高危 `vuln_*` 专项，吃满单任务并发上限 4；不向非原生栈派二进制专家。
-3. **阶段 6–10 交错流式闭环**：候选一旦产出即推 `dynamic_prober`，同步利用剩余并发槽位推进下一波静态专项或防御绕过（`auth_auditor` / `bypass_tester`）；命中实证漏洞立即推 `chain_analyst` → `poc_author` → `review_attack_validator` → `report_writer`。
-4. **按需折叠专家（`on_demand_enrichment`）**：`free_auditor`（主力无果或非标架构补漏）、`review_falsifier`（纯静态无活靶机或争议高危链复核）、`arch_analyst`/`sca_analyst`/`intel_scout`/`cred_config_hunter`/`surface_mapper`/`predeploy_planner`/`onboarding` 均仅在出现明确缺口时按需调用。
+2. **阶段 5 满载并发波次与增量缝合（每波 3–4 路）**：Wave-1 按 `detected_stacks` 与 `static_sweep.signals` 并行派发互补 `vuln_*` 与 `cred_config_hunter`；Wave-2 / 阶段 6 起，常规激活 `free_auditor` 担任**增量边界整理与跨类状态缝合中枢**（承接首批中间原语/凭据跨类缝合，以及单例测绘退休后的新子应用/内部服务局部增量整理），不向非原生栈派二进制专家。
+3. **阶段 6–10 交错雪球闭环**：候选一旦产出即推 `dynamic_prober`，同步利用空槽推进未跑专项、`free_auditor` 或 `auth_auditor` → `bypass_tester`；当 `static_sweep.handoff_targets`/`handoff_followup`、`verified_vuln_board` 或 `history_context` 暴露新边界（新可达接口/窃取密文/新信任域/共享载体）时，即时向对应未退休专家（`free_auditor`/`cred_config_hunter`/`auth_auditor`/`vuln_*`）发起定向二阶回边，验真后推 `chain_analyst` → `poc_author` → `review_attack_validator` → `report_writer`。
+4. **按需折叠专家（`on_demand_enrichment`）**：`review_falsifier`（纯静态无活靶机或争议高危链复核）、`surface_mapper`/`predeploy_planner` 等仅在出现明确缺口时按需调用。
 
 ### 3. 遇阻持续推进策略
 

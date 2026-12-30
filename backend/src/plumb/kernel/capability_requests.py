@@ -8,16 +8,14 @@ from plumb.executor.observation_policy import restrict_request
 from plumb.executor.preflight import compatible_host_request
 from plumb.executor.request_context import project_host_constraints
 from plumb.kernel.delivery_identity import session_contract
-from plumb.kernel.expert_policy import expert_subagents_enabled
 from plumb.kernel.format_recovery import (
     FORMATS,
     SUBSTANTIVE_FINALIZATION,
     substantive_finalization_request,
 )
-from plumb.kernel.native_goals import attach_native_goal
 from plumb.kernel.records import Session
 from plumb.kernel.review_scope import assigned_evidence_review
-from plumb.kernel.session_requests import attach_subagents_capability
+from plumb.kernel.session_requests import attach_expert_execution_capabilities
 
 
 def task_grant(store, task):
@@ -91,36 +89,11 @@ def candidate_requests(kernel, store, work):
             yield kernel._executor, request
             yield kernel._executor, correction_request(base)
             return
-        repair_or_review = bool(
-            work.exit_review_for
-            or getattr(work, 'acceptance_scope', 'research') == 'delivery_repair'
-            or work.expert_id.startswith('review_')
-            or work.research_stage.endswith(':challenge')
+        request = attach_expert_execution_capabilities(
+            kernel, store, session, request, work=work, session_dir=None,
         )
-        request = attach_subagents_capability(
-            request,
-            enabled=(not repair_or_review and _mounted_subagents_enabled(kernel, work)),
-            supports_host_tools=bool(getattr(getattr(kernel, '_executor', None), 'supports_host_tools', False)),
-            repair_or_review=repair_or_review,
-        )
-        request = attach_native_goal(store, session, request, work=work)
     yield kernel._executor, request
     yield kernel._executor, correction_request(base)
-
-
-def _mounted_subagents_enabled(kernel, work) -> bool:
-    mount_report = getattr(kernel, 'mount_report', None)
-    if not callable(mount_report):
-        return False
-    try:
-        report = mount_report(task_id=work.task_id)
-    except Exception:
-        return False
-    entries = report.get('experts', ()) if isinstance(report, dict) else ()
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get('expert_id') == work.expert_id and entry.get('path'):
-            return expert_subagents_enabled(entry['path'])
-    return False
 
 
 def _author_request(kernel, store, task, work, session, base):
@@ -129,7 +102,13 @@ def _author_request(kernel, store, task, work, session, base):
     grant = task_grant(store, task)
     if assigned_evidence_review(store, work):
         grant = {'services': [], 'lab_observation': grant.get('lab_observation')}
+    local_only = bool(
+        not grant.get('node')
+        and not grant.get('lab_observation')
+        and grant.get('local_session_tools')
+    )
     return compatible_host_request(base, replace(base,
         dynamic_tools=kernel._host_tools._specs(grant, work, session),
         documentation_search=bool(grant.get('documentation_search'))),
-        supports_host_tools=getattr(kernel._executor, 'supports_host_tools', False))
+        supports_host_tools=getattr(kernel._executor, 'supports_host_tools', False),
+        local_session_only=local_only)

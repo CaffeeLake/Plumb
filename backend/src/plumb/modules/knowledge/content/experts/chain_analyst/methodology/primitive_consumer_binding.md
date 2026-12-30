@@ -82,7 +82,7 @@ A runtime-snapshot mismatch is not a breakthrough result and does not refute the
 
 候选多时按"缺失能力最小、环境匹配最强、授权开销最低"优先。创建辅助材料后必须回到原图检查它是否实际消费；未消费则记 `unused_reason`。
 
-`binding_state=statically_supported` 时，`chain_analyst` 直接在当前授权 runtime 中完成可复核的自测闭环；自测成功则升级为 `runtime_verified`，**不再回调或转派 `dynamic_prober`**。仅当自测确认缺乏上游静态事实无法闭环时登记精准 gap：缺接口、路由或参数契约时交 `api_extractor`；缺身份模型时交 `auth_auditor`；缺配置或路径绑定时交 `arch_analyst` / `extractor` / `code_restorer`。所有 gap 写可执行下一步和 owner。 A runtime-snapshot mismatch must carry expected_binding, observed_binding, the exact mismatched fields, the affected consumer binding, any reproducible current-runtime control, and the owner responsible for re-verifying the edge.
+`binding_state=statically_supported` 时，`chain_analyst` 直接在当前授权 runtime 中完成可复核的自测闭环；自测成功则升级为 `runtime_verified`，**不再回调或转派 `dynamic_prober`**。仅当自测确认缺乏上游静态事实或新域深度审计无法单会话闭环时，登记带精确坐标且指向未退休专家的 `handoff_exposure[<expert_id>]`：新发现子应用/内部服务入口与跨类状态缝合交 `free_auditor`（单例 `api_extractor`/`extractor`/`code_restorer` 退休后不回抛）；动态窃取密文/密钥库交 `cred_config_hunter`；复杂认证控制交 `auth_auditor`；垂直汇点交对应 `vuln_*`。所有 gap 写可执行下一步和 owner。 A runtime-snapshot mismatch must carry expected_binding, observed_binding, the exact mismatched fields, the affected consumer binding, any reproducible current-runtime control, and the owner responsible for re-verifying the edge.
 
 ## 6. 反过拟合
 

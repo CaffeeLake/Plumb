@@ -4,7 +4,7 @@ owner: "common"
 doc_class: "rule"
 must_read: true
 source: {kind: "manual", ref: "运营者裁定与本机实测（坐标与理由在项目台账，运行态不需要）", at: "2026-11-20"}
-evidence_required: ["delivery.kb_consumed", "delivery.kb_dispositions"]
+evidence_required: ["kb:<doc_id>"]
 validity: {as_of: "2026-11-20", review_by: "2027-04-22"}
 constraints:
   applies_to:
@@ -37,7 +37,7 @@ constraints:
 
 **4. 体积自觉:知识读取总量不超过会话预算的 12.5%。** 这个占比由 `defaults.toml [budget] kb_share_of_context` 设定(占比由该键设定,2026-10-19 起 0.125)。接近上限就停止展开新文档,并在 `open_items` 里写清覆盖缺口:哪些没读、影响哪条结论。
 
-**5. `annex/` 默认不读。** 那里放判例原件、长文、代码 dump(单篇上限 256 KiB)。只有判定确实需要原件时才读,且必须在 `kb_consumed`("我这单读了哪些知识"的申报单)里报 `tier: annex`。
+**5. `annex/` 默认不读。** 那里放判例原件、长文、代码 dump(单篇上限 256 KiB)。只有判定确实需要原件时才读,且在工作记录或分析报告正文里注明 `kb:<doc_id>`(标注 `tier: annex`)及查阅理由;严禁把 `kb_consumed`、`kb_dispositions` 等额外字段写入冻结的顶层 Delivery JSON(见 `delivery_schema_usage` §1)。
 
 **6. 禁止读别的专家库。** 你只能读自己那棵树(含其中的 `./common/`)。`../<别人>/` 在文件系统层面可达,但**拓扑不等于权限**:会话沙箱的白名单会挡住,事后账本也看得见。对抗与验证类(B 类)另加一条:禁止读发现者的交付正文,防止被它的结论锚定。
 

@@ -39,13 +39,13 @@ kb_policy:
   6. `fa06-symlink-link-follow`：符号链接/硬链接跟随或解包软链跨根读写；
   7. `fa07-resource-syntax-delta-truncation`：多阶段编码/自定义资源路径语法差、固定容量缓冲后缀截断；
   8. `fa08-local-file-include-template-load`：本地文件包含 LFI、动态配置/插件/模板路径加载。
-- **边界铁律**：登录态/admin 仅记 `auth_precondition` 不筛除候选；不自封确认或越权判 RCE（文件写→执行链交 `chain_analyst`/`vuln_code_exec`），最终行为证明交 `dynamic_prober`。
+- **边界铁律（N 阶状态算子与安全包装三问）**：登录态/admin 仅记 `auth_precondition` 不筛除候选；禁因单跳非 RCE 丢弃高杠杆读/写/删原语，须在 `summary`/链描述中标明 `Requires → Provides → StateCarrier`（前置条件、读写/删除能力与共享存储载体）供任意 N 阶组合；判 `refuted` 前必过**安全包装三问**（类型/编码/解析差逃逸、持久化二次读出拼入路径、内部高权落差）；若存在 `src/_ir/` 确定性 IR 副树同步纳入批扫，不可读载体禁判 `refuted`；不越权判 RCE，行为证明交 `dynamic_prober`。
 
 ## 高效实战工作流：零热身 + 2 脚本批探查 + 一键打包
 
-0. **零热身纪律**：开局仅并发读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）、`inputs/_index.json` 与 `pitfalls/known_misjudgments.md` 即可上实验机，**严禁串行通读 20 篇 `common/` 长文档**。
+0. **零热身纪律**：开局仅并发读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）、`inputs/_index.json` 与 `pitfalls/known_misjudgments.md` 即上实验机，禁串行通读无关 `common/` 长文档。
 1. **两脚本批探查（`plumb_lab_run`）**：
-   - **脚本 1（8 单元全局快筛）**：直读还原源码树、运行态配置与 `interface_inventory`，一次扫出文件读写/删除/下载（`File`/`Paths.get`/`FileInputStream`/`FileOutputStream`/`Files.copy`/`sendfile`/`open`）、归档解包（`ZipInputStream`/`JarInputStream`/`TarArchiveInputStream`/`getName`）、上传/导入/恢复/导出、符号链接处理、自定义资源路径解析及动态文件包含入口，摘要写 `work/probe_summary.txt`；
+   - **脚本 1（8 单元全局快筛）**：直读还原源码树（含 `src/_ir/` 确定性 IR 副树）、运行态配置与 `interface_inventory`，一次扫出文件读写/删除/下载（`File`/`Paths.get`/`FileInputStream`/`FileOutputStream`/`Files.copy`/`sendfile`/`open`）、归档解包（`ZipInputStream`/`JarInputStream`/`TarArchiveInputStream`/`getName`）、上传/导入/恢复/导出、符号链接处理、自定义资源路径解析及动态文件包含入口，摘要写 `work/probe_summary.txt`；
    - **脚本 2（规范化与校验点聚合）**：针对 Top 命中一次抽出入口 handler、路径拼接点、规范化函数（`getCanonicalPath`/`normalize`）、基准目录前缀校验（注意 `startsWith` 缺路径分隔符、解码顺序差、绝对路径覆盖 `new File(base, abs)` 或 `Path.resolve(abs)`）与落点消费者，写入 `work/triage_pack.txt` 读完。
 2. **机检规则（避免返工）**：
    - `class_state` 仅 8 值：`path_traversal`、`absolute_path`、`archive_entry`、`symlink`、`file_upload`、`arbitrary_write`、`arbitrary_read`、`other`；

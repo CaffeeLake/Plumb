@@ -150,6 +150,11 @@ def tool_specs(grant):
             _process_spec(),
             _lab_run_spec(grant),
         ])
+    elif not grant.get('node') and grant.get('local_session_tools') and not grant.get('lab_observation'):
+        specs.extend([
+            _capability_stage_spec(),
+            _lab_run_spec(grant),
+        ])
     providers = [name for name in grant['services'] if name in ('fofa', 'shodan')]
     if providers:
         specs.append(_tool('plumb_exposure_count', 'Count public index matches; not verified vulnerabilities.',

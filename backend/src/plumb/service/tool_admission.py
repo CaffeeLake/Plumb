@@ -35,8 +35,13 @@ def prepare_call(host, request, name, args, call_id, key, owner, effect, executi
         work = store.load_work_order(owner.work_order_id).record
         try:
             diagnostic = host._fixed_diagnostic(store, work, owner.session_id, name, args)
-            if name == 'plumb_lab_run' and hasattr(host, 'lab') and hasattr(host.lab, 'validate_run_args'):
-                host.lab.validate_run_args(request.task_id, args, context=owner)
+            if name == 'plumb_lab_run':
+                from plumb.service.local_session_lab import is_local_session_grant, validate_local_run_args
+
+                if is_local_session_grant(grant):
+                    validate_local_run_args(host, request, args)
+                elif hasattr(host, 'lab') and hasattr(host.lab, 'validate_run_args'):
+                    host.lab.validate_run_args(request.task_id, args, context=owner)
         except PreparationEvidenceError as error:
             reply = refused(host, store, owner, name, args, call_id, domain_refusal(error))
             return {'refusal': {**reply, 'validation': error.validation}}

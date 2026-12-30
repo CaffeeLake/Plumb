@@ -343,6 +343,14 @@ def _extract_taskpack_defaults(taskpack: dict[str, Any]) -> dict[str, Any]:
             pol = sa.get('coverage_policy')
             if isinstance(pol, dict) and isinstance(pol.get('required_sub_item_ids'), list):
                 defaults.setdefault('required_sub_item_ids', list(pol['required_sub_item_ids']))
+            mscope = sa.get('material_scope')
+            if isinstance(mscope, dict):
+                defaults.setdefault('material_scope', dict(mscope))
+        mscope_top = ac.get('material_scope')
+        if isinstance(mscope_top, dict):
+            defaults.setdefault('material_scope', dict(mscope_top))
+    if isinstance(taskpack.get('material_scope'), dict):
+        defaults.setdefault('material_scope', dict(taskpack['material_scope']))
     return defaults
 
 
@@ -512,8 +520,6 @@ def _build_rows_and_model(
 
         ev_refs = _str_list(raw.get('evidence_refs')) or _str_list(first_pt.get('evidence_refs')) or default_ev
         gap_ids = _str_list(raw.get('gap_ids'))
-        if result == 'unresolved' and not gap_ids:
-            gap_ids = [f'gap-{_slug(cov_id)}']
 
         default_reason = (
             'source-to-sink taint flow reaches sink without neutralization'
@@ -597,6 +603,36 @@ def _build_rows_and_model(
                 f'(missing={sorted(set(CODE_EXEC_UNITS) - set(actual_units))!r})'
             )
 
+    raw_explicit_gaps = draft.get('gaps')
+    if not raw_explicit_gaps and isinstance(draft.get('reconciliation'), dict):
+        raw_explicit_gaps = draft['reconciliation'].get('gaps')
+    explicit_gaps = {
+        g['gap_id']: dict(g)
+        for g in (raw_explicit_gaps or ())
+        if isinstance(g, dict) and isinstance(g.get('gap_id'), str)
+    }
+    rows_by_cov = {r['coverage_id']: r for r in rows}
+    rows_by_sub: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if r['sub_item_id']:
+            rows_by_sub[r['sub_item_id']].append(r)
+    for gid, gbody in explicit_gaps.items():
+        for cid in _str_list(gbody.get('affected_coverage_ids')):
+            if cid in rows_by_cov:
+                matched_rows = [rows_by_cov[cid]]
+            elif cid in rows_by_sub:
+                matched_rows = rows_by_sub[cid]
+            else:
+                raise PackageAuditError(
+                    f'gap {gid!r}: affected_coverage_ids entry {cid!r} does not match any matrix coverage_id or sub_item_id'
+                )
+            for row_obj in matched_rows:
+                if gid not in row_obj['gap_ids']:
+                    row_obj['gap_ids'].append(gid)
+    for row in rows:
+        if row['result'] == 'unresolved' and not row['gap_ids']:
+            row['gap_ids'] = [f"gap-{_slug(row['coverage_id'])}"]
+
     explicit_traces = {
         t['trace_id']: dict(t)
         for t in (draft.get('traces') or ())
@@ -610,13 +646,14 @@ def _build_rows_and_model(
         if row['group_id']:
             rows_by_group[row['group_id']].append(row)
         for gid in row['gap_ids']:
-            gap_members[gid].append(row)
+            if row not in gap_members[gid]:
+                gap_members[gid].append(row)
         tid = row['trace_ref']
         if not tid:
             continue
+        is_unres = row['result'] == 'unresolved'
         if tid not in traces_by_id:
             is_cand = row['result'] == 'candidate'
-            is_unres = row['result'] == 'unresolved'
             is_refuted_pt = row['result'] == 'refuted' and bool(row['point_ids'])
             hops = [
                 {
@@ -657,6 +694,11 @@ def _build_rows_and_model(
                 }],
                 'gap_ids': list(row['gap_ids']) if is_unres else [],
             }
+        elif is_unres and tid not in explicit_traces:
+            cur_gids = traces_by_id[tid].setdefault('gap_ids', [])
+            for gid in row['gap_ids']:
+                if gid not in cur_gids:
+                    cur_gids.append(gid)
 
     explicit_groups = {
         g['group_id']: dict(g)
@@ -687,25 +729,21 @@ def _build_rows_and_model(
             'exceptions': list(raw_grp.get('exceptions') or []),
         })
 
-    explicit_gaps = {
-        g['gap_id']: dict(g)
-        for g in (draft.get('gaps') or ())
-        if isinstance(g, dict) and isinstance(g.get('gap_id'), str)
-    }
     gaps_out: list[dict[str, Any]] = []
     all_gap_ids = sorted(set(gap_members) | set(explicit_gaps))
     for gid in all_gap_ids:
         members = gap_members.get(gid, [])
+        if not members:
+            raise PackageAuditError(
+                f'gap {gid!r}: must reference at least one matrix row via row gap_ids or affected_coverage_ids'
+            )
         raw_gap = explicit_gaps.get(gid, {})
-        first = members[0] if members else {}
+        first = members[0]
         is_unres = any(m['result'] == 'unresolved' for m in members)
         gaps_out.append({
             'gap_id': gid,
             'kind': str(raw_gap.get('kind') or ('source_unavailable' if is_unres else 'baseline_gap')),
-            'affected_coverage_ids': (
-                _str_list(raw_gap.get('affected_coverage_ids'))
-                or [m['coverage_id'] for m in members]
-            ),
+            'affected_coverage_ids': [m['coverage_id'] for m in members],
             'reason': str(
                 raw_gap.get('reason')
                 or first.get('unresolved_reason')
@@ -714,6 +752,7 @@ def _build_rows_and_model(
             ),
             'next_action': str(
                 raw_gap.get('next_action')
+                or raw_gap.get('next_step')
                 or first.get('next_step')
                 or 'Collect missing source/runtime evidence.'
             ),
@@ -1236,15 +1275,27 @@ def package_audit(
         and not blocking_gap_ids
     )
 
+    mscope = tp_defaults.get('material_scope')
+    if not isinstance(mscope, dict) and isinstance(draft.get('material_scope'), dict):
+        mscope = draft['material_scope']
+    pointer_scope = isinstance(mscope, dict) and mscope.get('identity_set_complete') is False
+
     report_summary: dict[str, Any] = {
         'schema': SCHEMA,
         'vulnerability_found': 'yes' if candidate_ids else 'no',
         'vulnerability_count': len(candidate_ids),
         'confirmed_vulnerability_count': 0,
-        'full_analysis_status': 'complete' if full_complete else 'partial',
-        'interface_analysis_status': f'{closed_identities}/{len(by_identity)}',
-        'interface_denominator': len(by_identity),
-        'interface_closed_count': closed_identities,
+        'full_analysis_status': 'complete' if (full_complete and not pointer_scope) else 'partial',
+        'interface_analysis_status': 'unknown' if pointer_scope else f'{closed_identities}/{len(by_identity)}',
+        'interface_denominator': None if pointer_scope else len(by_identity),
+        'interface_closed_count': None if pointer_scope else closed_identities,
+        **(
+            {
+                'provenance_anchor_count': mscope.get('anchor_count'),
+                'declared_interface_count': mscope.get('declared_interface_count'),
+            }
+            if pointer_scope else {}
+        ),
         'non_interface_surface_analysis_status': (
             f'{semantic_closed}/{len(rows)}'
             if has_sub_units
@@ -1435,7 +1486,14 @@ def build_draft_schema_hint(expert_id: str | None = None) -> dict[str, Any]:
             'baseline_identifier': '<from taskpack assigned_baseline_identities[0].identifier>',
             'rows': [row_example],
             'candidates': [cand_example],
-            'gaps': [{'gap_id': 'gap-1', 'reason': '<concrete gap>', 'owner': '<owner>', 'next_step': '<next>'}],
+            'gaps': [{
+                'gap_id': 'gap-1',
+                'kind': 'slice_budget_cutoff',
+                'affected_coverage_ids': ['cov-1'],
+                'reason': '<concrete gap>',
+                'owner': eid,
+                'next_action': '<next>',
+            }],
             'report_markdown': '# Static Audit Summary\n...',
         },
     }

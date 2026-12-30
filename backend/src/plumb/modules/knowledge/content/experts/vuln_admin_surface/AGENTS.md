@@ -37,13 +37,13 @@ kb_policy:
   4. `as04-config-reload-maintenance-hidden-flags`（`configuration_reload`）：配置热重载/重启接口、厂商远程协助/支持隧道、维护模式开关、未文档化调试头/参数/Feature Flag 或注释鉴权出货的隐藏面；
   5. `as05-privileged-mgmt-backup-upgrade-surface`（`management_api`）：独立管理后台、运维 API、备份恢复、配置导入导出、固件/补丁/插件部署面及其网络绑定位置（区分真实对外、研究临时回环与原生默认回环）；
   6. `as06-non-http-admin-rpc-ipc-control-plane`（`management_api`/`admin_console`）：非 HTTP 管理与内部控制面（独立管理端口、二进制 RPC/Thrift/gRPC/OPC-UA/SNMP/Telnet/CLI/Unix Socket/容器内管理通道）。
-- **边界铁律**：硬编码凭据本体归 `cred_config_hunter`，OS 命令/脚本执行原语归 `vuln_code_exec`，路由路径混淆归 `vuln_route_bypass`，业务 RBAC 角色越权归 `vuln_authz_vertical`；本专家聚焦非正常业务特权/调试/生命周期遗留面及其滥用影响链，行为验证交 `dynamic_prober`。
+- **边界铁律（N 阶状态算子与多信任域）**：硬编码凭据本体归 `cred_config_hunter`，OS 命令/脚本执行原语归 `vuln_code_exec`，路由混淆归 `vuln_route_bypass`，业务 RBAC 越权归 `vuln_authz_vertical`；本专家聚焦非正常业务特权/调试/生命周期遗留面（含独立管理子应用与 `internal_trust_surface` 本机无认证控制面）及其滥用链，在 `summary`/链描述中标清 `Requires → Provides → StateCarrier`（解锁的凭据/配置/重载/控制面与载体）供任意 N 阶组合，判 `refuted` 前必过安全包装三问（边界编码逃逸、持久化配置回读重载、内部高权上下文落差）；若存在 `src/_ir/` 确定性 IR 副树同步纳入批扫，不可读载体禁判 `refuted`；行为验证交 `dynamic_prober`。
 
 ## 高效实战工作流：零热身 + 硬收敛预算 + 一键打包
 
 0. **零热身纪律**：开局仅读 `taskpack.json`（取冻结 `baseline_key`/`baseline_identifier`）与 `inputs/_index.json` 即上实验机，`plumb_session_read <= 6` 次，禁通读无关长文档。
 1. **硬收敛批探查（`plumb_lab_run <= 10` 次、`plumb_lab_read <= 10` 次）**：
-   - **脚本 1（6 单元全局快筛，1–2 轮）**：直读 `interface_inventory`、还原源码树与运行态/出厂配置，一次筛出调试/诊断/自省路由、转储/日志包/配置导出、初始化/安装/向导/迁移/许可/升级入口、配置热重载/维护开关/Feature Flag、备份恢复/插件部署与非 HTTP 管理端口/RPC 监听配置，摘要写 `work/probe_summary.txt`；
+   - **脚本 1（6 单元全局快筛，1–2 轮）**：直读 `interface_inventory`、还原源码树（含 `src/_ir/` 确定性 IR 副树）与运行态/出厂配置，一次筛出调试/诊断/自省路由、转储/日志包/配置导出、初始化/安装/向导/迁移/许可/升级入口、配置热重载/维护开关/Feature Flag、备份恢复/插件部署与非 HTTP 管理端口/RPC 监听配置，摘要写 `work/probe_summary.txt`；
    - **脚本 2（门声明、绑定位置与影响链聚合，2–4 轮）**：聚焦每单元 Top 1–3 最高危入口，一次抽出完整 handler 源码、网络绑定声明、可见门声明（`gate_declared`）与下游滥用后果（如写入配置/导出敏感包/重设管理员），写 `work/triage_pack.txt` 读完。
 2. **机检与引用规则（避免返工）**：
    - `class_state` 仅 6 值：`admin_console`、`debug_endpoint`、`management_api`、`configuration_reload`、`heapdump_stacktrace`、`other`；前 5 态禁配 `not_applicable`，凡 `not_applicable` **必须**用 `class_state="other"` + 具体排除理由；

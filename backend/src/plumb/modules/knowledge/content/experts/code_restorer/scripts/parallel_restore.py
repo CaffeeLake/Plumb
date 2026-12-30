@@ -38,9 +38,9 @@ NESTED_BINARY_SUFFIXES: frozenset[str] = frozenset({
     '.so', '.dll', '.exe', '.wasm', '.pyc', '.pyo', '.dex', '.dylib',
 })
 P1_PRIORITY_KEYWORDS: tuple[str, ...] = (
-    'web-inf/classes', '.war', 'auth', 'security', 'idcs', 'oauth', 'oidc', 'jwt',
+    'web-inf/classes', '.war', 'auth', 'security', 'oauth', 'oidc', 'jwt',
     'jose', 'saml', 'pki', 'crypto', 'xml', 'parser', 'jdbc', 'task', 'util',
-    'sdo', 'gdal', 'map', 'spatial', 'sgtech', 'broker', 'realm', 'login', 'sso',
+    'broker', 'realm', 'login', 'sso', 'admin', 'script', 'rpc', 'api',
 )
 
 STANDARD_RUNTIME_FILENAMES: frozenset[str] = frozenset({

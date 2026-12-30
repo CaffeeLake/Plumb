@@ -60,11 +60,10 @@ class SubagentBridge:
         if not callable(peek):
             return
         for child_id, handle in list(self._children.items()):
-            if handle.status not in ('queued', 'running'):
-                continue
-            snapshot = peek(child_id)
-            if snapshot is not None:
-                self._children[child_id] = self._coerce(snapshot, handle)
+            if handle.status in ('queued', 'running', 'cancelled'):
+                snapshot = peek(child_id)
+                if snapshot is not None:
+                    self._children[child_id] = self._coerce(snapshot, handle)
 
     def spawn(self, *, expert_id, prompt):
         self._require_capability()

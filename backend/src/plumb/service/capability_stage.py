@@ -25,6 +25,14 @@ def stage_capability(lab, request, path, context):
     data = source.read_bytes()
     if len(data) != size:
         raise ValueError('Capability file changed while it was being read.')
+    from plumb.contracts.host_tools import grant_for
+    from plumb.service.local_session_lab import is_local_session_grant, local_stage_capability
+
+    store = getattr(lab, 'store', None)
+    grant = grant_for(store, request.task_id) if store is not None else None
+    if is_local_session_grant(grant):
+        return local_stage_capability(request, data, logical_path=plan.logical_path)
+
     with tempfile.TemporaryDirectory(prefix='plumb-capability-') as directory:
         snapshot = Path(directory) / 'capability'
         snapshot.write_bytes(data)

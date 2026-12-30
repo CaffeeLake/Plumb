@@ -2133,6 +2133,70 @@ def extract_packet_capabilities_and_meta(
             meta['candidate_count'] = len(point_ids)
             meta['candidate_point_count'] = len(point_ids)
             meta['point_ids'] = point_ids
+            if 'coverage_reconciliation.json' in raw_by_path:
+                try:
+                    rdoc = json.loads(raw_by_path['coverage_reconciliation.json'].decode('utf-8'))
+                except Exception:
+                    rdoc = {}
+                cov_to_unit: dict[str, str] = {}
+                closed_units: list[str] = []
+                if 'coverage_matrix.csv' in raw_by_path:
+                    try:
+                        import csv as _csv
+                        import io as _io
+
+                        reader = _csv.DictReader(_io.StringIO(raw_by_path['coverage_matrix.csv'].decode('utf-8', 'replace')))
+                        for mrow in reader:
+                            cid = str((mrow or {}).get('coverage_id') or '').strip()
+                            uid = str((mrow or {}).get('sub_item_id') or '').strip()
+                            res_val = str((mrow or {}).get('result') or '').strip().lower()
+                            if cid:
+                                unit_lbl = uid or cid
+                                cov_to_unit[cid] = unit_lbl
+                                if res_val in ('candidate', 'refuted', 'not_applicable') and unit_lbl not in closed_units:
+                                    closed_units.append(unit_lbl)
+                    except Exception:
+                        cov_to_unit = {}
+                        closed_units = []
+                if closed_units:
+                    meta['closed_unit_ids'] = closed_units
+                norm_eid = str(expert_id or '').strip().lower()
+                structural_owners = frozenset({
+                    'code_restorer', 'controller_config', 'operator',
+                    'external_input', 'deployment_engineer',
+                })
+                slice_markers = (
+                    'slice', 'budget', 'soft_deadline', 'soft_timeout', 'timeout',
+                    'untested', 'unfinished',
+                    '切片', '预算', '软超时', '软收敛', '超时', '未审完', '未测完', '时间耗尽',
+                )
+                structural_markers = (
+                    'decompiler', 'cfr', 'jadx', 'ghidra', 'unrestored',
+                    'not decompiled', 'bytecode', 'compiled carrier',
+                    '反编译', '未还原', '字节码', '编译载体', '未解包', '二进制载体',
+                )
+                slice_unresolved: list[str] = []
+                if isinstance(rdoc, dict) and isinstance(rdoc.get('gaps'), list):
+                    for gap in rdoc['gaps']:
+                        if not isinstance(gap, dict):
+                            continue
+                        owner = str(gap.get('owner') or '').strip().lower()
+                        if owner in structural_owners:
+                            continue
+                        if owner and owner not in (norm_eid, 'self', 'author'):
+                            continue
+                        kind_reason = f"{gap.get('kind') or ''} {gap.get('reason') or ''}".lower()
+                        is_slice_or_time = any(kw in kind_reason for kw in slice_markers)
+                        if not is_slice_or_time and any(mk in kind_reason for mk in structural_markers):
+                            continue
+                        for cid in (gap.get('affected_coverage_ids') or ()):
+                            cid_str = str(cid or '').strip()
+                            if cid_str:
+                                unit_label = cov_to_unit.get(cid_str, cid_str)
+                                if unit_label not in slice_unresolved:
+                                    slice_unresolved.append(unit_label)
+                if slice_unresolved:
+                    meta['unresolved_unit_ids'] = slice_unresolved
         elif slot.port_type == PortType.DYNAMIC_VERIFICATION_SET:
             if 'dynamic_verification_result.json' in raw_by_path:
                 try:

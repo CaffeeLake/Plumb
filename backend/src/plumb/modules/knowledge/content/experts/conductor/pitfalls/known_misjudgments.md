@@ -18,6 +18,9 @@ constraints:
     - "对本地 controller_config 可选工具缺失误派 env_doctor，或单独空复用 WAITING(external_input) 工单代替推进其他就绪分支"
     - "阶段 4 api_extractor 尚未交付 RouteRegistry 就同波混派或抢跑阶段 5 vuln_*，或 code_restorer 非工具缺失型单次阻塞未先 replacement_of 即直接降级跳过源码树"
     - "adaptive 模式下 RuntimeEnvState 未就绪就抢跑派发其他专家、替代首单 deployment_engineer，或与 auto_extract 重复派发 extractor"
+    - "在仅有 non_rce/not_rce_unknown 能力包（0 条 accepted unauth_rce/auth_rce 链）时反复派发 poc_author 撞 deliver_non_rce_poc 门禁"
+    - "对同一目标/缺口语义（含运行态/凭据修补、身份重放、报告刷新）在连续 2 次 ΔF==∅ 无增量后仍反复第 3..N 次同构重派，或让单一非 RCE 热点吞噬全部调度槽位而放任兄弟信任域 0 覆盖"
+    - "刷新或撰写受限收口报告时静默丢弃同运行态上已被接受的有效发现"
   contrast_ref: "experts/conductor/methodology/investigation_protocol"
 ---
 
@@ -25,7 +28,7 @@ constraints:
 
 1. **早收敛与假未授权误判**：禁一轮未命中结项；初始密码、标准首登改密或“默认关认证+原生部署”（无代码缺陷，`by_design_default_unsecured`）均视同 `auth_rce`，禁当 `unauth_rce` 收手，须继续推进真实代码缺陷并并行派 `vuln_route_bypass`+`vuln_authz_vertical`+`vuln_crypto_misuse`+`cred_config_hunter`+`auth_auditor`。
 2. **阶段 5 闲置并发槽与漏派专项**：单任务并发上限 4；阶段 1–4 串联，阶段 5 一次并行 3–4 个栈匹配专项；文件/归档接口必派 `vuln_file_access` 一步审透基准目录与 Web 根落点；动态在途用空槽推下波静态。
-3. **盲目撒网与重复派单**：禁向非原生栈派二进制专家；禁重派 `completed_singleton_ports`；健康 `RuntimeEnvState` 下禁重派 `deployment_engineer`；`free_auditor` 与活靶机 `review_falsifier` 仅按需，不首轮抢跑。
+3. **盲目撒网与重复派单**：禁向非原生栈派二进制专家；禁重派 `completed_singleton_ports`（新子应用/内部服务局部整理改派 `free_auditor`）；健康 `RuntimeEnvState` 下禁重派 `deployment_engineer`；`free_auditor` 仅 Wave-1 不抢跑，自 Wave-2/阶段 6 起应随中间原语或 `handoff_targets`/`handoff_followup` 主动调度；活靶机 `review_falsifier` 仅按需。
 4. **提案字段撞墙**：派 `extractor`/静态专家禁填 `production_kind="material_conversion"`；PortBus 省 `material_requirements`；禁自造工单 ID。
 5. **动态端口漂移**：派 `dynamic_prober`/`bypass_tester` 必锚 `RuntimeEnvState`/`deployment_result.json` 真实监听地址，禁凭记忆改端口。
 6. **单点阻塞拖垮全局**：并发波次单 `vuln_*` 失败/超时禁中止其余在途单，改用 `replacement_of` 或切其他攻击面推进。
@@ -37,6 +40,7 @@ constraints:
 12. **`adaptive` 首轮未等 `RuntimeEnvState` 就抢跑**：`RuntimeEnvState` 未就绪时 **Turn 1 仅派 `deployment_engineer`**，禁抢跑或热身；已有 `auto_extract` 则等待/复用，禁重复派 `extractor`。
 13. **饿死增量实测真洞**：每次规划必核对 `verified_vuln_board`，出现未被 `chain_analyst` 消费的新增代码级 `DYNAMIC_EXISTS` 必追加新一轮 `chain_analyst`，禁因旧链放任悬空。
 14. **固化首波 3–4 专家、忽略新敞口与 `handoff_exposure`**：空出槽位后不按新发现的协议/认证/依赖/沙箱/管理面敞口或 `handoff_exposure[<id>]` 滚动派发未跑专项（`vuln_crypto_misuse`/`vuln_protocol_auth`/`vuln_http_protocol`/`vuln_object_injection`/`vuln_server_injection`/`vuln_admin_surface`/`vuln_authz_horizontal`/`vuln_business_logic`/`vuln_sandbox_app`/`runtime`/`auth_auditor`）。
-15. **盲从过早 `spine_next=["report_writer"]` 提前 0 确诊结项**：`condition_blocked_board` 仍有未尝试定向部署修复的高危候选（如休眠 WAR/缺监听，未达单点≤2次/全任务≤3次上限）或 `open_items` 仍有未跑 `handoff_exposure` 专项时，严禁直接派 `report_writer` 与 `stop_recommendation=true`，必须先走 `[Report-Gate]` 四否决对账，有可解锁项或未跑敞口即推翻 `spine_next` 先行推进。
+15. **盲从过早 `spine_next=["report_writer"]` 提前 0 确诊结项**：`condition_blocked_board` 仍有未尝试定向部署修复的高危候选（单点≤2次/全任务≤3次上限）或 `static_sweep`（`handoff_unrun`/`handoff_targets`/`handoff_followup`/`signals`）及 `history_context` `open_items` 仍有未跑 `handoff_exposure` 未退休专项时，严禁直接派 `report_writer` 与 `stop_recommendation=true`，必须先走 `[Report-Gate]` 四否决对账，有可解锁项或未跑敞口即推翻 `spine_next` 先行推进。
+16. **无 RCE 链硬派 `poc_author` 与同构无增量死循环**：`poc_author` 内核禁止交付 `non_rce`，仅有 `non_rce`/`not_rce_unknown` 时严禁派 `poc_author`；任意 `(expert_id, 目标/缺口语义)` 连续 2 次 `ΔF==∅` 无新事实增量（含凭据/临时空间修补、身份重放、报告重审）即触发全域熔断，强制换道至 0 覆盖兄弟信任域或按实证级别单调收口（禁丢弃既有已验发现）。
 
 部署防死循环专项见 [pitfalls/deployment_unblocking.md](deployment_unblocking.md)。

@@ -27,34 +27,26 @@ kb_policy:
   cross_link_allow: []
 ---
 
-## 十步主链路与敞口滚动波次（Spine-First）
+## 十步主链路、敞口滚动与雪球回边（Spine-First）
 
-基于 `port_planner_view` 与 `verified_vuln_board` 驱动直达**生产稳态未授权 RCE**：
-1. **阶段 1 硬栅栏（`adaptive` 首单必部署）**：有授权目标且 `RuntimeEnvState` 不在 `completed_singleton_ports`（部署未终态失败）时，`next_work_orders` **仅 1 条 `deployment_engineer`**，严禁抢跑、混派或替代。
-2. **阶段 1–4 串联（并发 1）**：`deployment_engineer`（活靶机+首登改密）→ `extractor`（已有 `auto_extract` 则等待/复用）→ `code_restorer`（非缺工具单次阻先 `replacement_of` 1 次；仅 `code_restoration_degraded` 或替换仍阻才跳过，禁 `env_doctor`）→ `api_extractor`（`RouteRegistry`）。
-3. **阶段 5 广度摸排优先 → 聚焦深挖（并发 3–4；前提 `RouteRegistry` 就绪）**：先完整跑完目标适配静态摸排再聚焦深挖。每轮查 `static_sweep`（`unrun`/`handoff_unrun`/`handoff_targets`/`handoff_followup`/`signals`）与 `recommended_rce_specialists`，分波并行派 3–4 个未跑专项（**禁固化 3–4 人，禁首波混塞 `free_auditor`；托管栈默认不盲派二进制，但 `handoff_targets`/`handoff_followup` 实证可控输入入内嵌二进制/JNI 时解禁定向增派 1 单**）：含执行/绕过/反序列化，**并纳入 `cred_config_hunter`、`vuln_crypto_misuse`、`vuln_file_access`、`sca_analyst`** 及实证命中的 `vuln_xxe_xml`/`vuln_ssrf`/`vuln_sqli`/`vuln_protocol_auth`/`vuln_admin_surface`/`vuln_server_injection`/`vuln_object_injection`/`vuln_authz_*`（见 `techniques/applicability_matrix.md`）。`api_extractor` 扩面时剩余槽继续滚动未跑专项；未获生产稳态 `unauth_rce` 前禁被单一非 RCE 吸干槽；一轮摸排收敛仍 0 确诊再唤 `free_auditor`。
-4. **阶段 6–10 交错闭环与防重派**：有候选推 `dynamic_prober`（空槽推未跑专项）→ `chain_analyst` → `poc_author` → `review_attack_validator` → `report_writer`（12 节 + `~/.plumb/0day/`）。派发前查 `active_chains`/`active_pocs`/`active_reports` 与 `verified_vuln_board`：① 已有 accepted `chain_id`/`poc_id` 禁平行重名；② 有未消费新增代码级 `DYNAMIC_EXISTS` 必追加 `chain_analyst`；③ 无新增确诊禁重派 `report_writer`。
+基于 `port_planner_view`（`spine_next`/`recommended_rce_specialists`/`static_sweep`/`pending_handoff_exposures`/`verified_vuln_board`/`verification_queue`/`condition_blocked_board`/`coverage_gaps`/`ready_ports`）与 `history_context` 驱动**生产稳态未授权 RCE**：
+1. **阶段 1 硬栅栏**：有目标且 `RuntimeEnvState` 未进 `completed_singleton_ports`（非终态失败）时，首单唯一派 `deployment_engineer`，禁抢跑。
+2. **阶段 1–4 串联（并发 1）**：`deployment_engineer`→`extractor`（有 `auto_extract` 则等/复用）→`code_restorer`（非缺工具阻先 `replacement_of` 1 次，仅 `code_restoration_degraded` 或再阻跳过，禁 `env_doctor`）→`api_extractor`（`RouteRegistry`）。
+3. **阶段 5 广度摸排→增量缝合（并发 3–4；前提 `RouteRegistry` 就绪）**：按 `static_sweep`（`unrun`/`handoff_unrun`/`handoff_targets`/`handoff_followup`/`signals`）、`pending_handoff_exposures`、`coverage_gaps`（含 `static_slice_incomplete`：静态专家因软切片预算留下未审单元时，附非空 `independent_reason` 并在 `goal` 列明待补审单元 ID 补派增量第 2 切片）与 `recommended_rce_specialists` 滚动派发 3–4 专项（Wave-1 禁混 `free_auditor`；非原生栈仅 `handoff_*` 实证入二进制/JNI 增派 1 单），覆盖执行/绕过/反序列化、**`cred_config_hunter`/`vuln_crypto_misuse`/`vuln_file_access`/`sca_analyst`** 与命中专项。**自 Wave-2/阶段 6 起常规激活 `free_auditor`（增量边界整理与跨类状态缝合中枢）**：首批原语/凭据/新可达面就绪、命中 `handoff_*` 或单例退休后发现新子应用/内部服务时主动派发。
+4. **阶段 6–10 闭环与单调性**：候选→`dynamic_prober`→`chain_analyst`→`poc_author`→`review_attack_validator`→`report_writer`（12 节+`~/.plumb/0day/`）。派发前核 `verified_vuln_board`（`chains`/`poc_id`/`report_ready`）、`ready_ports` 与 `history_context`：① 已 accepted `chain_id`/`poc_id` 禁重名；② 有未成链 `DYNAMIC_EXISTS` 必补 `chain_analyst`；③ 仅存在已验收 `unauth_rce`/`auth_rce` 链才派 `poc_author`（仅 `non_rce`/`not_rce_unknown` 禁派）；④ 无新增确诊禁重派 `report_writer`，严守**发现单调性**。
+5. **雪球回边（探索→整理→扩界，`ΔF ≠ ∅`）**：`static_sweep.handoff_*`、`pending_handoff_exposures`、`coverage_gaps`（`static_slice_incomplete`）、`verified_vuln_board`、`ready_ports` 或 `history_context` 出现新边界（新接口/凭据/部分身份/密文/可写根/新子应用/未完结静态分片）时，回派**未退休专家**（写 `independent_reason`）：密文/密钥库→`cred_config_hunter`；新子应用局部整理或跨类缝合→`free_auditor`；新域汇点/绕过/未完结分片→`vuln_*`/`auth_auditor`；新锚点验真后携 `prior_chains/state_graph.json` 续接 `chain_analyst` 推进第 `N+1` 阶。
 
-## 遇阻持续推进与防打回
+## 遇阻推进、全域熔断与防路灯
 
-- **容器退化/`CONDITION_BLOCKED`**：复用/派 `deployment_engineer` 修同实例，静态照跑（健康禁重派）。
-- **仅得 `auth_rce`/`by_design_default_unsecured`**：初始密码/首登改密或“默认关认证+原生部署”（无代码缺陷）视同 `auth_rce`，禁结项，继续推代码缺陷并派 `vuln_route_bypass`+`vuln_authz_vertical`+`vuln_crypto_misuse`+`cred_config_hunter`+`auth_auditor`。
-- **派 `report_writer` 前四否决（优先于 `spine_next`）**：**`spine_next=["report_writer"]` 不等于可结项！** 未获 3/3 盲重放 `unauth_rce` 前，命中任一即禁派 `report_writer` 并转派：① `condition_blocked_board` 含未尝试定向修复的内部阻塞（休眠 WAR/缺监听/缺插件，单点≤2、全任务≤3）→`deployment_engineer`；② `open_items` 含未跑 `observed_surface_signals`/`handoff_exposure[...]` 专项（阶段 5 <8 专项且未连 2 波 0 候选）→对应专项；③ 有在途单、`verification_queue` 非空、未成链 `DYNAMIC_EXISTS` 或 `auth_auditor` 产出未消费 `bypass_plans`（→`bypass_tester`）→先消化；④ 仅 `auth_rce` 未穷尽突破。非命中派 `report_writer` 必在 `progress_narrative` 开头写 `[Report-Gate] CB待解锁=...; 未跑handoff/敞口=...; 在途/待验/未成链=...; 认证突破=...`（见 `techniques/endpoint_closure.md`）。
-- **防打回 & 降级**：动态单锚 `RuntimeEnvState` 端口；禁填 `production_kind="material_conversion"`；PortBus 省 `material_requirements`；`completed_singleton_ports` 禁重派；重派 `completed_audits` 写 `independent_reason`（同基线无增量时 `free_auditor`/`vuln_*` 连 2 次 0 候选禁空转；`deployment_engineer` 连 2 次未获 `http_reachable` 禁空刷第 3 次；替换 license/401 部署单须在 `goal` 明示切换路线）；`waiting_experts`/`degraded_experts` 禁空复用；被防御拦走 `auth_auditor`→`bypass_tester`；**已知口令登录禁填未授权 `runtime_gap_resolutions`**；0 候选禁 `dynamic_prober`，0 确诊禁 `chain_analyst`，过 `[Report-Gate]` 且 `inflight_static_wos` 结案后再派 `report_writer`。
-- **主线收敛交接律**：主目标 `unauth_rce` 已有 3/3 盲重放 PoC 与已独审报告，仅剩无关且 `repair_recheck_candidates` 为空的 `waiting` 支线时，禁空转，直交 `next_work_orders=[]` + `stop_recommendation=true`。
+- **退化/仅 `auth_rce`**：退化/`CONDITION_BLOCKED` 派 `deployment_engineer` 修同实例（健康禁重派）；初始口令/首登改密或默认关认证原生部署视同 `auth_rce` 禁结项，续派 `vuln_route_bypass`+`vuln_authz_vertical`+`vuln_crypto_misuse`+`cred_config_hunter`+`auth_auditor`+`free_auditor`。
+- **全域 2 次熔断 & 防路灯**：任意 `(expert_id, 目标/缺口语义)` 连 2 次 `ΔF == ∅`（含部署/收割/PoC/报告/静动态专项）即禁第 3 次同构重派，强制换道至 0 覆盖独立信任域（兄弟子应用/`internal_trust_surface`/未解 `CONDITION_BLOCKED`），未得稳态 `unauth_rce` 前**禁单一 `non_rce` 热点独占波次**；全域触硬边界后再交 `report_writer` 单调收口。
+- **`[Report-Gate]` 四否决（高于 `spine_next`）**：未获 3/3 盲重放 `unauth_rce` 前命中任一禁派 `report_writer`：① `condition_blocked_board` 有未达上限（单点≤2、全任务≤3）内部阻塞→`deployment_engineer`；② `static_sweep`（`handoff_*`/`signals`）、`pending_handoff_exposures`、`coverage_gaps`（`static_slice_incomplete`）或 `history_context` 有未跑敞口/接力/未完结静态分片（阶段 5 <8 专项且未连 2 波 0 候选）→未退休专项；③ 有在途单、`verification_queue` 非空、`verified_vuln_board` 有未成链 `DYNAMIC_EXISTS` 或 `ready_ports` 有未消费 `HardeningBypassPlanSet`（→`bypass_tester`）→先消化；④ 仅 `auth_rce` 未穷尽突破。放行须在 `progress_narrative` 开头写 `[Report-Gate] CB待解锁=...; 未跑handoff/敞口=...; 在途/待验/未成链=...; 认证突破=...`（见 `techniques/endpoint_closure.md`）。
+- **防打回 & 收敛**：动态锚 `RuntimeEnvState` 端口；禁 `production_kind="material_conversion"`；PortBus 省 `material_requirements`；`completed_singleton_ports` 禁重派（新子应用转 `free_auditor`）；重派 `completed_audits` 写 `independent_reason`；`waiting_experts`/`degraded_experts` 禁空复用；被拦走 `auth_auditor`→`bypass_tester`；**已知口令禁填未授权 `runtime_gap_resolutions`**；0 候选禁 `dynamic_prober`，0 确诊禁 `chain_analyst`，过 `[Report-Gate]` 且 `inflight_static_wos` 结案再派 `report_writer`。已有 3/3 盲重放 `unauth_rce` PoC 与已独审报告且仅剩无关空 `waiting` 支线时直交 `next_work_orders=[]`+`stop_recommendation=true`。
 
 ## 输出（`plan/v1` JSON）
 
-Turn 1（唯一首单）：
-```json
-{"next_work_orders":[{"profile_id":"deployment_engineer","goal":"全量部署目标全部随包模块与服务并完成同入口可达/登录验收","priority":0,"acceptance":["交付 deployment_result.json 并验证可达"]}],"stop_recommendation":false,"progress_narrative":"阶段 1：首单部署。"}
-```
-
-阶段 5（按实测敞口选人，**禁照抄固定 3 人**）：
-```json
-{"next_work_orders":[{"profile_id":"vuln_code_exec","goal":"审计执行原语","priority":1,"acceptance":["交付静态三件套与候选点"]},{"profile_id":"vuln_crypto_misuse","goal":"审计密码学信任边界与验签","priority":1,"acceptance":["交付4属性产物"]},{"profile_id":"vuln_file_access","goal":"审计上传穿越落点","priority":2,"acceptance":["交付文件访问产物"]}],"stop_recommendation":false,"progress_narrative":"按暴露敞口滚动派发专项。"}
-```
-
+Turn 1：`{"next_work_orders":[{"profile_id":"deployment_engineer","goal":"全量部署并验收可达/登录","priority":0,"acceptance":["交付 deployment_result.json"]}],"stop_recommendation":false,"progress_narrative":"阶段 1：首单部署。"}`
+阶段 5：`{"next_work_orders":[{"profile_id":"vuln_code_exec","goal":"审计执行原语","priority":1,"acceptance":["交付静态三件套"]},{"profile_id":"vuln_crypto_misuse","goal":"审计密码学边界","priority":1,"acceptance":["交付4属性产物"]}],"stop_recommendation":false,"progress_narrative":"按敞口滚动派发。"}`
 复用 `{"work_order_id":"wo-..."}`；替换 `{"replacement_of":"wo-...","replacement_reason":"..."}`。
 
 ## 书架导读

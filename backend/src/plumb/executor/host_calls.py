@@ -23,6 +23,25 @@ SAME_ARGUMENT_FAILURE_LIMIT = 10
 EMPTY_ARTIFACT_FAILURE_LIMIT = 11
 FINALIZATION_STAGING_TOOLS = frozenset({'plumb_artifact_submit', 'plumb_artifact_submit_batch'})
 LOCAL_READONLY_TOOLS = frozenset({'plumb_session_read', 'plumb_docs_read', 'plumb_observations'})
+DEFAULT_PACKAGING_GRACE_S = 300.0
+MAX_PACKAGING_TOTAL_CALLS = 24
+MAX_PACKAGING_LAB_CALLS = 10
+MAX_PACKAGING_STAGING_CALLS = 16
+SUBAGENT_HARVEST_TOOLS = frozenset({
+    'plumb_subagent_list',
+    'plumb_subagent_wait',
+    'plumb_subagent_stop',
+})
+PACKAGING_ALLOWED_TOOLS = frozenset({
+    'plumb_lab_stage_capability',
+    'plumb_lab_run',
+    'plumb_lab_read',
+    'plumb_session_read',
+    'plumb_docs_read',
+    'plumb_observations',
+    'plumb_artifact_submit',
+    'plumb_artifact_submit_batch',
+}) | SUBAGENT_HARVEST_TOOLS
 MAX_FINALIZATION_STAGING_CALLS = 16
 MAX_EXPERT_READONLY_CALLS = 160
 MAX_NORMAL_STAGING_CALLS = 64
@@ -56,16 +75,27 @@ def active_tool_budget_hook():
     if not stack:
         return None, None, None, False
     runtime = stack[-1]
-    soft_deadline = getattr(runtime, 'soft_deadline', None)
     hard_deadline = getattr(runtime, 'deadline', None)
-    has_soft = soft_deadline is not None
-    effective_deadline = (min(soft_deadline, hard_deadline)
-                          if (soft_deadline is not None and hard_deadline is not None)
-                          else soft_deadline if soft_deadline is not None
-                          else hard_deadline)
+    if getattr(runtime, 'packaging', False):
+        pkg_deadline = getattr(runtime, 'packaging_deadline', None)
+        has_soft = False
+        effective_deadline = (
+            min(pkg_deadline, hard_deadline)
+            if (pkg_deadline is not None and hard_deadline is not None)
+            else pkg_deadline if pkg_deadline is not None
+            else hard_deadline
+        )
+        total_budget = getattr(runtime, 'packaging_budget_s', None) or DEFAULT_PACKAGING_GRACE_S
+    else:
+        soft_deadline = getattr(runtime, 'soft_deadline', None)
+        has_soft = soft_deadline is not None
+        effective_deadline = (min(soft_deadline, hard_deadline)
+                              if (soft_deadline is not None and hard_deadline is not None)
+                              else soft_deadline if soft_deadline is not None
+                              else hard_deadline)
+        total_budget = getattr(runtime, 'soft_timeout_s', None) or getattr(runtime.request, 'timeout_s', None)
     if effective_deadline is None:
         return None, None, None, False
-    total_budget = getattr(runtime, 'soft_timeout_s', None) or getattr(runtime.request, 'timeout_s', None)
     remaining = max(0.0, effective_deadline - time.monotonic())
 
     def _cutoff() -> bool:
@@ -109,6 +139,7 @@ def answer_tool(runtime, message):
         return
     tool_name = str(params.get('tool') or '')
     max_calls = effective_max_tool_calls(runtime, request)
+    is_packaging = bool(getattr(runtime, 'packaging', False))
     is_finalizing = bool(getattr(runtime, 'finalizing', False))
     is_finalization_only = bool(getattr(request, 'finalization_only', False))
     is_finalization_staging = (
@@ -117,19 +148,79 @@ def answer_tool(runtime, message):
     )
     is_local_readonly = (
         request.role == 'expert'
+        and not is_packaging
         and not is_finalizing
         and not is_finalization_only
         and tool_name in LOCAL_READONLY_TOOLS
     )
     exempt_budget = False
     staging_allowance_exhausted = False
+    packaging_budget_exhausted = None
+    counted_packaging_lab = False
     incremented_attr = None
     current_count = int(getattr(runtime, 'tool_calls_count', 0))
     over_budget = isinstance(max_calls, int) and max_calls > 0 and (current_count + 1) > max_calls
-    if over_budget and maybe_extend_session_lease(runtime, trigger='tool_budget'):
+    if not is_packaging and over_budget and maybe_extend_session_lease(runtime, trigger='tool_budget'):
         max_calls = effective_max_tool_calls(runtime, request)
         over_budget = isinstance(max_calls, int) and max_calls > 0 and (current_count + 1) > max_calls
-    if is_finalization_staging and (over_budget or is_finalizing):
+    if is_packaging:
+        if is_finalization_staging:
+            used_normal_staging = int(getattr(runtime, 'normal_staging_calls', 0))
+            if used_normal_staging < MAX_NORMAL_STAGING_CALLS:
+                runtime.normal_staging_calls = used_normal_staging + 1
+                incremented_attr = 'normal_staging_calls'
+                exempt_budget = True
+            else:
+                used_pkg_staging = int(getattr(runtime, 'packaging_staging_calls', 0))
+                if used_pkg_staging < MAX_PACKAGING_STAGING_CALLS:
+                    runtime.packaging_staging_calls = used_pkg_staging + 1
+                    incremented_attr = 'packaging_staging_calls'
+                    exempt_budget = True
+                else:
+                    runtime.packaging_tool_calls = int(getattr(runtime, 'packaging_tool_calls', 0)) + 1
+                    packaging_budget_exhausted = (
+                        'tool_budget_exhausted',
+                        f'Packaging staging allowance ({MAX_PACKAGING_STAGING_CALLS} calls) is exhausted.',
+                    )
+        else:
+            pkg_used = int(getattr(runtime, 'packaging_tool_calls', 0)) + 1
+            runtime.packaging_tool_calls = pkg_used
+            incremented_attr = 'packaging_tool_calls'
+            exempt_budget = True
+            if pkg_used > MAX_PACKAGING_TOTAL_CALLS:
+                packaging_budget_exhausted = (
+                    'tool_budget_exhausted',
+                    f'Pre-finalization packaging tool allowance ({MAX_PACKAGING_TOTAL_CALLS} calls) is exhausted.',
+                )
+            elif tool_name.startswith('plumb_lab_'):
+                pkg_lab = int(getattr(runtime, 'packaging_lab_calls', 0)) + 1
+                runtime.packaging_lab_calls = pkg_lab
+                counted_packaging_lab = True
+                if pkg_lab > MAX_PACKAGING_LAB_CALLS:
+                    packaging_budget_exhausted = (
+                        'lab_op_budget_exhausted',
+                        f'Pre-finalization packaging lab operation allowance ({MAX_PACKAGING_LAB_CALLS} calls) is exhausted.',
+                    )
+        if packaging_budget_exhausted is not None:
+            soft_output = {
+                'status': packaging_budget_exhausted[0],
+                'error': packaging_budget_exhausted[1],
+                'instruction': (
+                    'Stop calling tools now; finish this packaging turn so the host can start the '
+                    'final structured Delivery JSON submission turn.'
+                ),
+            }
+            result = _response(False, soft_output)
+            try:
+                _publish_result(state, params, soft_output, False, soft_output)
+            finally:
+                runtime.last_turn_activity = time.monotonic()
+                runtime.transport.write({'id': message['id'], 'result': result})
+            observer = getattr(runtime, '_observe_tool_outcome', None)
+            if callable(observer):
+                observer(params.get('turnId'), tool_name, params.get('arguments'), soft_output, False)
+            return
+    elif is_finalization_staging and (over_budget or is_finalizing):
         used_staging = int(getattr(runtime, 'finalization_staging_calls', 0))
         if used_staging < MAX_FINALIZATION_STAGING_CALLS:
             runtime.finalization_staging_calls = used_staging + 1
@@ -217,7 +308,7 @@ def answer_tool(runtime, message):
             observer(params.get('turnId'), tool_name, params.get('arguments'), soft_output, False)
         return
     counted_lab_op = False
-    if tool_name.startswith('plumb_lab_'):
+    if tool_name.startswith('plumb_lab_') and not is_packaging:
         counted_lab_op = True
         runtime.lab_op_calls = int(getattr(runtime, 'lab_op_calls', 0)) + 1
         max_lab_ops = getattr(request, 'max_lab_ops', None)
@@ -269,6 +360,10 @@ def answer_tool(runtime, message):
                 setattr(runtime, incremented_attr, max(0, int(getattr(runtime, incremented_attr, 0)) - 1))
             if counted_lab_op:
                 runtime.lab_op_calls = max(0, int(getattr(runtime, 'lab_op_calls', 0)) - 1)
+            if counted_packaging_lab:
+                runtime.packaging_lab_calls = max(0, int(getattr(runtime, 'packaging_lab_calls', 0)) - 1)
+    if is_finalization_staging and success:
+        runtime.successful_staging_calls = int(getattr(runtime, 'successful_staging_calls', 0)) + 1
     record_lease_progress(runtime, tool_name, params.get('arguments'), output, success=success)
     view = model_result(params.get('tool'), output, request.tool_result_projection)
     view = _attach_soft_budget_notice(
@@ -299,6 +394,7 @@ def _attach_soft_budget_notice(runtime, request, view, *, counted_tool_call: boo
     """Attach concise 75%/90% budget convergence notices to expert tool responses before hard exhaustion."""
     if (request.role != 'expert'
             or not isinstance(view, dict)
+            or getattr(runtime, 'packaging', False)
             or getattr(runtime, 'finalizing', False)
             or getattr(request, 'finalization_only', False)):
         return view
